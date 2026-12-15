@@ -59,7 +59,7 @@ BCTL_TEST_FORCE_FALLBACKS=1 pnpm e2e
 
 ```sh
 diff -ru skill packages/cli/skill
-git add -- README.md README.ko.md CHANGELOG.md CHANGELOG.ko.md \
+git add -- README.md README.ko.md CHANGELOG.md CHANGELOG.ko.md pnpm-lock.yaml \
   docs/{architecture,protocol,browserskill-comparison.ko,release.ko,store-listing}.md \
   packages/{cli,extension,protocol}/{package.json,src} packages/cli/skill skill tests/e2e/run.mjs
 git status --short

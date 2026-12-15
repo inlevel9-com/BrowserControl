@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "commander": "^13.1.0",
-    "ws": "^8.18.0"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@browser-control/protocol": "workspace:*"

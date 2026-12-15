@@ -45,6 +45,7 @@ The browser still reads the page on each request. Response size depends on the p
 
 ### Check existing automation
 
+- The CLI and daemon now use `ws` 8.23.2. Rebuild and restart the daemon to pick up the fix for [memory exhaustion in ws](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
 - `open`, `back`, `forward` and `reload` now exit with code 1 on timeout. MCP reports timeouts as tool errors.
   Scripts using `&&` or `set -e` may stop here. Check the tab before retrying because navigation can still finish later.
 - Invalid CSS selectors and unknown element references now produce errors. Element waits report the last observed state in `attached` and `visible`.
