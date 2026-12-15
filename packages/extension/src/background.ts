@@ -234,6 +234,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
 });
 
+chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+  sessions.replaceTab(addedTabId, removedTabId);
+  recorder.end(removedTabId, "tab_closed");
+  cdp.forget(removedTabId);
+});
+
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   const s = sessions.byWindow(windowId);
   if (s) s.activeTabId = tabId;
@@ -274,6 +280,8 @@ chrome.runtime.onMessage.addListener((msg: { type: string; [k: string]: unknown 
         break;
       case "bctl.user_interrupt": {
         const sid = String(msg.sessionId ?? "");
+        const session = sessions.get(sid);
+        if (session) session.interruptCount++;
         emit("session.user_interrupt", { session_id: sid, tab_id: sender.tab?.id });
         sendResponse({ ok: true });
         break;

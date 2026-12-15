@@ -6,7 +6,7 @@
 //   event    { event, payload? }
 // The transport never interprets frames; routing happens in the daemon and the extension dispatcher.
 
-export const PROTOCOL_VERSION = "1.1";
+export const PROTOCOL_VERSION = "1.2";
 export const DEFAULT_REMOTE_PORT = 52811;
 export const DEFAULT_WS_PORT = 52810;
 export const EXTENSION_CLIENT_ID = "browser-control-extension";
@@ -331,10 +331,8 @@ export interface SessionStartResult {
 export interface SessionStopParams {
   session_id: string;
 }
-export interface SessionStopResult {
+export interface SessionStopResult extends ToolSessionStopResult {
   session_id: string;
-  returned_tabs: number[];
-  closed_tabs: number[];
 }
 export interface SessionListResult {
   sessions: SessionEntry[];
@@ -373,6 +371,8 @@ export interface ToolSessionStartResult {
 export interface ToolSessionStopResult {
   returned_tabs: number[];
   closed_tabs: number[];
+  /** Return could not be confirmed. The extension did not close the window. */
+  unreturned_tabs?: number[];
 }
 
 export type TabScope = "user" | "agent" | "all";
@@ -437,14 +437,21 @@ export interface SnapshotParams extends TabScoped {
   max_chars?: number;
   /** Restrict to the subtree of a ref or CSS selector. */
   root?: string;
+  /** Request a compact reply relative to the most recent observation. */
+  since?: string;
 }
+export type SnapshotDelta =
+  | { kind: "unchanged"; base_id: string }
+  | { kind: "patch"; base_id: string; start_line: number; delete_count: number };
 export interface SnapshotResult {
   tab_id: number;
   url: string;
   title: string;
   /** Observation id; refs are valid for this document until navigation. */
   observation_id: string;
+  /** Full outline unless delta is present. For a patch, the replacement lines. */
   text: string;
+  delta?: SnapshotDelta;
   ref_count: number;
   truncated: boolean;
   dialog?: DialogInfo;
@@ -623,14 +630,18 @@ export interface WaitForElementParams extends TabScoped {
   target: string;
   state?: "visible" | "hidden" | "attached" | "detached";
   timeout_ms?: number;
+  poll_ms?: number;
 }
 export interface WaitForElementResult {
   tab_id: number;
   matched: boolean;
   elapsed_ms: number;
+  /** Last probe completed within the budget, or null if no probe completed. */
+  attached: boolean | null;
+  visible: boolean | null;
 }
 export interface WaitForNavigationParams extends TabScoped {
-  /** Wait until the URL matches this substring/regex (optional). */
+  /** Wait until the URL contains this literal substring (optional). */
   url_includes?: string;
   wait_until?: "load" | "domcontentloaded";
   timeout_ms?: number;
@@ -639,6 +650,27 @@ export interface WaitForNavigationResult {
   tab_id: number;
   url: string;
   reached: "load" | "domcontentloaded" | "timeout";
+}
+
+/** Validate before dispatch so a malformed timeout cannot start a navigation. */
+export function waitOptionsError(method: string, params: Record<string, unknown>): RpcError | undefined {
+  const { timeout_ms, poll_ms, state, wait_until } = params;
+  if (timeout_ms !== undefined && (typeof timeout_ms !== "number" || !Number.isInteger(timeout_ms) || timeout_ms < 1 || timeout_ms > 300_000)) {
+    return rpcError("invalid_params", "timeout_ms must be an integer from 1 to 300000", { reason: "invalid_timeout" });
+  }
+  if (method === "tool.wait_for_element") {
+    if (typeof params.target !== "string" || !params.target.trim()) return rpcError("invalid_params", "expected an element ref or CSS selector", { reason: "invalid_target" });
+    if (poll_ms !== undefined && (typeof poll_ms !== "number" || !Number.isInteger(poll_ms) || poll_ms < 16 || poll_ms > 2000)) {
+      return rpcError("invalid_params", "poll_ms must be an integer from 16 to 2000", { reason: "invalid_poll" });
+    }
+    if (state !== undefined && !["visible", "hidden", "attached", "detached"].includes(state as string)) {
+      return rpcError("invalid_params", "expected visible, hidden, attached or detached", { reason: "invalid_state" });
+    }
+  } else if (method === "tool.wait_for_navigation" && params.url_includes !== undefined && typeof params.url_includes !== "string") {
+    return rpcError("invalid_params", "url_includes must be a string", { reason: "invalid_url_filter" });
+  } else if (wait_until !== undefined && wait_until !== "load" && wait_until !== "domcontentloaded" && !(method === "tool.navigate" && wait_until === "none")) {
+    return rpcError("invalid_params", "invalid navigation wait condition", { reason: "invalid_wait_until" });
+  }
 }
 
 export type DialogType = "alert" | "confirm" | "prompt" | "beforeunload";

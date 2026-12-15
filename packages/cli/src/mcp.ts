@@ -24,6 +24,7 @@ import {
   type ScreenshotResult,
   type ScrollResult,
   type SessionStartResult,
+  type SessionStopResult,
   type SnapshotResult,
   type TabListResult,
   type TablesResult,
@@ -32,6 +33,7 @@ import {
   type WaitForNavigationResult,
 } from "@browser-control/protocol";
 import { rpc } from "./client";
+import { describeSnapshot, waitTimeout } from "./observations";
 import { describeTable, fetchArtifact, readWireFiles, renderTable, type TableFormat } from "./files";
 import { VERSION } from "./version";
 
@@ -126,6 +128,7 @@ export async function runMcpServer(opts: McpOptions): Promise<void> {
     return (await startSession()).session_id;
   }
   async function call<T>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number): Promise<T> {
+    timeoutMs = waitTimeout(method, params) ?? timeoutMs;
     const s = await session();
     try {
       return await rpc<T>(method, { session_id: s, ...params }, timeoutMs ? { timeoutMs } : {});
@@ -134,6 +137,9 @@ export async function runMcpServer(opts: McpOptions): Promise<void> {
       if (e instanceof RpcFailure && /^session_/.test(String(e.error.data?.reason ?? ""))) sid = null;
       throw e;
     }
+  }
+  function checkNavigation(r: NavigateResult): void {
+    if (r.status === "timeout") throw new RpcFailure({ code: "timeout", message: `navigation timed out at ${r.url}. Check the tab before repeating the action.` });
   }
   const actionText = (r: ActionResult, verb: string) =>
     `${verb} ${r.target} (via ${r.via})${r.navigated_to ? `\nnavigated to ${r.navigated_to} — take a new snapshot` : ""}${r.dialog ? `\n${r.dialog.type} dialog opened: ${JSON.stringify(r.dialog.message)} — decide it with browser_dialog` : ""}`;
@@ -172,19 +178,21 @@ export async function runMcpServer(opts: McpOptions): Promise<void> {
         if (!sid) return text("no session to stop");
         const id = sid;
         sid = null;
-        const r = await rpc<{ returned_tabs: number[] }>("session.stop", { session_id: id });
-        return text(`session ${id} stopped (returned ${r.returned_tabs.length} borrowed tab(s))`);
+        const r = await rpc<SessionStopResult>("session.stop", { session_id: id });
+        return text(`session ${id} stopped (returned ${r.returned_tabs.length} borrowed tab(s))` +
+          (r.unreturned_tabs?.length ? `\nCould not confirm return of tab(s) ${r.unreturned_tabs.join(", ")}. Check the former Agent Window.` : ""));
       },
     },
     {
       name: "browser_open",
       title: "Open a URL",
       description: "Navigate the session's active tab to a URL and wait for it to load.",
-      inputSchema: obj({ url: str("URL; https:// is added when no scheme is given"), timeout_ms: num("Load timeout (default 30000)") }, ["url"]),
+      inputSchema: obj({ url: str("URL; https:// is added when no scheme is given"), wait_until: str("Page readiness (default load)", { enum: ["load", "domcontentloaded", "none"] }), timeout_ms: num("Load timeout in ms, 1–300000 (default 30000)") }, ["url"]),
       needsSession: true,
       async run(a) {
-        const r = await call<NavigateResult>("tool.navigate", { url: a.url, timeout_ms: a.timeout_ms ?? 30_000 }, 120_000);
-        return text(`opened ${r.url}${r.title ? ` — ${r.title}` : ""}${r.status === "timeout" ? " (still loading)" : ""}`);
+        const r = await call<NavigateResult>("tool.navigate", { url: a.url, wait_until: a.wait_until, timeout_ms: a.timeout_ms ?? 30_000 });
+        checkNavigation(r);
+        return text(`opened ${r.url}${r.title ? ` — ${r.title}` : ""}`);
       },
     },
     {
@@ -196,6 +204,7 @@ export async function runMcpServer(opts: McpOptions): Promise<void> {
       async run(a) {
         const m = { back: "tool.navigate_back", forward: "tool.navigate_forward", reload: "tool.reload" }[String(a.action)] ?? "tool.reload";
         const r = await call<NavigateResult>(m, {}, 60_000);
+        checkNavigation(r);
         return text(`${a.action}: ${r.url}${r.title ? ` — ${r.title}` : ""}`);
       },
     },
@@ -203,12 +212,12 @@ export async function runMcpServer(opts: McpOptions): Promise<void> {
       name: "browser_snapshot",
       title: "Page outline with refs",
       description: "Accessibility-style outline of the page. Interactive elements carry refs like @e12 for the action tools. Refs expire on navigation.",
-      inputSchema: obj({ full: bool("Include all visible text, not only interactive elements and headings"), root: str("Limit to a subtree (ref or CSS selector)"), max_chars: num("Truncate (default 40000)") }),
+      inputSchema: obj({ full: bool("Include all visible text, not only interactive elements and headings"), root: str("Limit to a subtree (ref or CSS selector)"), max_chars: num("Truncate (default 40000)"), since: str("Previous observation ID for a compact update. A full outline is returned if the baseline cannot be used.") }),
       readOnly: true,
       needsSession: true,
       async run(a) {
-        const r = await call<SnapshotResult>("tool.snapshot", { mode: a.full ? "full" : "interactive", root: a.root, max_chars: a.max_chars ?? 40_000 });
-        return text(`# ${r.title}\n# ${r.url} (tab ${r.tab_id}, ${r.ref_count} refs${r.truncated ? ", TRUNCATED" : ""})\n${r.text}${r.dialog ? `\n! ${r.dialog.type} dialog open: ${JSON.stringify(r.dialog.message)}` : ""}`);
+        const r = await call<SnapshotResult>("tool.snapshot", { mode: a.full ? "full" : "interactive", root: a.root, max_chars: a.max_chars ?? 40_000, since: a.since });
+        return text(describeSnapshot(r));
       },
     },
     {
@@ -328,21 +337,38 @@ export async function runMcpServer(opts: McpOptions): Promise<void> {
     {
       name: "browser_wait",
       title: "Wait",
-      description: "Wait for an element state, a URL, or a fixed time. Give exactly one of element, url_includes, ms.",
-      inputSchema: obj({ element: str("Ref or selector to wait for"), state: str("visible | hidden | attached | detached", { enum: ["visible", "hidden", "attached", "detached"] }), url_includes: str("Wait until the URL contains this and the page has loaded"), ms: num("Just wait this long"), timeout_ms: num("Default 10000") }),
+      description: "Wait for an element state, navigation, or a fixed duration. Give one of element, url_includes (or wait_until alone), ms. Timeouts return an error.",
+      inputSchema: obj({
+        element: TARGET,
+        state: str("Element state (default visible)", { enum: ["visible", "hidden", "attached", "detached"] }),
+        poll_ms: num("Element polling interval, 16–2000 ms (default 100)"),
+        url_includes: str("Wait for this substring in the committed URL"),
+        wait_until: str("Navigation readiness (default load)", { enum: ["load", "domcontentloaded"] }),
+        ms: num("Fixed duration, 0–60000 ms"),
+        timeout_ms: num("Timeout for element or navigation, 1–300000 ms (default 10000)"),
+      }),
       readOnly: true,
       needsSession: true,
       async run(a) {
-        const timeout = Number(a.timeout_ms ?? 10_000);
-        if (a.element) {
-          const r = await call<WaitForElementResult>("tool.wait_for_element", { target: a.element, state: a.state ?? "visible", timeout_ms: timeout }, timeout + 10_000);
-          return text(r.matched ? `${a.element} is ${a.state ?? "visible"} after ${r.elapsed_ms}ms` : `timeout: ${a.element} not ${a.state ?? "visible"} after ${r.elapsed_ms}ms`);
+        const navigation = a.url_includes !== undefined || a.wait_until !== undefined;
+        if ([a.element !== undefined, navigation, a.ms !== undefined].filter(Boolean).length !== 1 ||
+            ((a.state !== undefined || a.poll_ms !== undefined) && a.element === undefined) ||
+            (a.ms !== undefined && a.timeout_ms !== undefined)) {
+          throw new RpcFailure({ code: "invalid_params", message: "choose one wait mode: element, navigation, or ms" });
         }
-        if (a.url_includes !== undefined) {
-          const r = await call<WaitForNavigationResult>("tool.wait_for_navigation", { url_includes: a.url_includes, timeout_ms: timeout }, timeout + 10_000);
+        const timeout_ms = a.timeout_ms ?? 10_000;
+        if (a.element !== undefined) {
+          const r = await call<WaitForElementResult>("tool.wait_for_element", { target: a.element, state: a.state ?? "visible", timeout_ms, poll_ms: a.poll_ms });
+          if (!r.matched) throw new RpcFailure({ code: "timeout", message: `${a.element} not ${a.state ?? "visible"} after ${r.elapsed_ms}ms (attached=${r.attached}, visible=${r.visible})` });
+          return text(`${a.element} is ${a.state ?? "visible"} after ${r.elapsed_ms}ms`);
+        }
+        if (navigation) {
+          const r = await call<WaitForNavigationResult>("tool.wait_for_navigation", { url_includes: a.url_includes, wait_until: a.wait_until, timeout_ms });
+          if (r.reached === "timeout") throw new RpcFailure({ code: "timeout", message: `navigation timed out at ${r.url}` });
           return text(`${r.reached}: ${r.url}`);
         }
-        const ms = Math.min(Number(a.ms ?? 1000), 60_000);
+        const ms = a.ms;
+        if (typeof ms !== "number" || !Number.isInteger(ms) || ms < 0 || ms > 60_000) throw new RpcFailure({ code: "invalid_params", message: "ms must be an integer from 0 to 60000" });
         await rpc("tool.wait_ms", { ms });
         return text(`waited ${ms}ms`);
       },

@@ -1,5 +1,5 @@
 // Daemon state: connected browsers, sessions, per-session queues, and tombstones for ended sessions.
-import type { BrowserEntry, BrowserMeta, ControllerInfo, ProcessIdentity, SessionEntry } from "@browser-control/protocol";
+import { type BrowserEntry, type BrowserMeta, type ControllerInfo, methodEffect, type ProcessIdentity, RpcFailure, rpcError, type SessionEntry } from "@browser-control/protocol";
 import type { WebSocket } from "ws";
 
 export interface BrowserClient {
@@ -22,6 +22,8 @@ export interface DaemonSession {
   agentWindowId?: number;
   activeTabId?: number;
   interrupted: boolean;
+  /** Increases on Stop so resume cannot revive already queued actions. */
+  interruptCount: number;
   controller?: ControllerInfo;
   /** Serialises tool calls for this session. */
   queue: Promise<unknown>;
@@ -32,6 +34,39 @@ export class DaemonState {
   readonly sessions = new Map<string, DaemonSession>();
   /** session id → why it ended; consulted so the CLI gets a precise error after the fact. */
   readonly tombstones = new Map<string, { reason: string; at: number }>();
+
+  interruptSession(id: string, source: BrowserClient): boolean {
+    const s = this.sessions.get(id);
+    if (!s || s.browserInstanceId !== source.instanceId || this.browsers.get(source.instanceId) !== source) return false;
+    s.interrupted = true;
+    s.interruptCount++;
+    return true;
+  }
+
+  enqueueTool<T>(s: DaemonSession, method: string, run: () => Promise<T>): Promise<T> {
+    const interruptCount = s.interruptCount;
+    const mutates = methodEffect(method) === "mutate";
+    const check = () => {
+      if (this.sessions.get(s.id) !== s) {
+        const reason = this.tombstones.get(s.id)?.reason ?? "stopped";
+        throw new RpcFailure(rpcError("not_found", `session ${s.id} ended before ${method} started`, { reason: `session_${reason}`, hint: "start a new session" }));
+      }
+      if (mutates && (s.interrupted || s.interruptCount !== interruptCount)) {
+        const hint = s.interrupted
+          ? "ask the user how to proceed; `bctl session resume <id>` re-enables actions, `bctl session stop <id>` ends it"
+          : "Stop discarded the queued action. Inspect the page before deciding what to do next";
+        throw new RpcFailure(rpcError("user_aborted", `the user pressed Stop on session ${s.id} before ${method} started`, { reason: "user_interrupt", hint }));
+      }
+    };
+    check();
+    const dispatch = () => {
+      check();
+      return run();
+    };
+    const next = s.queue.then(dispatch, dispatch);
+    s.queue = next.catch(() => undefined);
+    return next;
+  }
 
   browserEntry(b: BrowserClient): BrowserEntry {
     let sessions = 0;

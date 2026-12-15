@@ -10,7 +10,6 @@ import {
   DEFAULT_WS_PORT,
   isRequestFrame,
   isToolMethod,
-  methodEffect,
   PROTOCOL_VERSION,
   type RecordFrameEvent,
   type RecordStartParams,
@@ -330,6 +329,7 @@ export class Daemon {
       agentWindowId: r.agent_window_id,
       activeTabId: r.active_tab_id,
       interrupted: false,
+      interruptCount: 0,
       controller: p.controller,
       queue: Promise.resolve(),
     };
@@ -439,23 +439,16 @@ export class Daemon {
 
   forwardTool(method: string, params: Record<string, unknown>): Promise<unknown> {
     const s = this.requireSession(String(params.session_id ?? ""));
-    if (s.interrupted && methodEffect(method) === "mutate") {
-      throw new RpcFailure(rpcError("user_aborted", `the user pressed Stop on session ${s.id}; browser actions are blocked`, { reason: "user_interrupt", hint: "ask the user how to proceed; `bctl session resume <id>` re-enables actions, `bctl session stop <id>` ends it" }));
-    }
     const client = this.browserFor(s);
     const timeout = toolTimeout(method, params);
-    const run = async () => {
+    return this.state.enqueueTool(s, method, async () => {
       s.lastActivityAt = Date.now();
       const r = await this.ext.call(client, method, params, timeout);
       s.lastActivityAt = Date.now();
       if (method === "tool.tab_select" || method === "tool.tab_borrow") s.activeTabId = Number(params.tab_id);
       if (method === "tool.tab_create" && (params.active ?? true)) s.activeTabId = (r as { tab_id: number }).tab_id;
       return r;
-    };
-    // Per-session serialisation: one browser action at a time per session; sessions run in parallel.
-    const next = s.queue.then(run, run);
-    s.queue = next.catch(() => undefined);
-    return next;
+    });
   }
 
   private onExtensionEvent(b: BrowserClient, event: string, payload: Record<string, unknown>): void {
@@ -464,14 +457,9 @@ export class Daemon {
       case "session.window_closed":
         this.endSession(sid, "user_closed_window");
         break;
-      case "session.user_interrupt": {
-        const s = this.state.sessions.get(sid);
-        if (s) {
-          s.interrupted = true;
-          this.log(`session ${sid}: user interrupt`);
-        }
+      case "session.user_interrupt":
+        if (this.state.interruptSession(sid, b)) this.log(`session ${sid}: user interrupt`);
         break;
-      }
       case "record.frame":
         this.recordings.addFrame(payload as unknown as RecordFrameEvent);
         break;

@@ -1,4 +1,4 @@
-# Store listing — BrowserControl 1.1.1
+# BrowserControl store listing
 
 ## Chrome Web Store
 
@@ -14,7 +14,7 @@ What the agent can do: open pages, read an accessibility outline of the page, ex
 
 Works with Chrome, Edge, Whale, Brave, Arc, Dia and other Chromium 125+ browsers. All communication stays on your machine (loopback WebSocket to the local `bctl` daemon). No account, no analytics, no remote servers.
 
-Install the CLI and the agent skill from https://github.com/oswarld/BrowserControl.
+Install the CLI and the agent skill from [BrowserControl on GitHub](https://github.com/inlevel9-com/BrowserControl).
 
 **Single purpose**: Execute browser automation requests from the user's local `bctl` CLI in an isolated Agent Window.
 
@@ -22,7 +22,6 @@ Install the CLI and the agent skill from https://github.com/oswarld/BrowserContr
 - `debugger`: dispatch trusted mouse/keyboard input, capture screenshots, read console and network events, and handle JavaScript dialogs on tabs the agent controls.
 - `scripting` + host permission `<all_urls>`: read the page outline, text and HTML, and scroll on any site the user sends the agent to; the agent's target sites are not known in advance.
 - `tabs`, `windows`: create and manage the Agent Window, list tabs, and move a user tab into/out of the Agent Window when the user lends it.
-- `webNavigation`: detect page loads to re-apply the control badge.
 - `storage`: keep the daemon port, label, and a random instance id.
 - `alarms`: keep the service worker's local WebSocket alive.
 - `cookies`: list cookie names (never values) so an agent can tell whether a site session exists.
@@ -47,7 +46,7 @@ BrowserControl은 Claude Code, Codex, Cursor, Gemini CLI 등 셸 명령을 실�
 
 Whale, Chrome, Edge, Brave, Arc, Dia 등 Chromium 125 이상 브라우저를 지원합니다. 모든 통신은 내 컴퓨터 안(127.0.0.1의 bctl 데몬)에서만 이루어지며 계정, 분석, 외부 서버가 없습니다.
 
-CLI와 에이전트 스킬 설치: https://github.com/oswarld/BrowserControl
+[BrowserControl 저장소](https://github.com/inlevel9-com/BrowserControl)에서 CLI와 에이전트 스킬을 설치하세요.
 
 **권한 설명 (downloads)**: 에이전트가 요청한 파일을 브라우저의 로그인 상태로 내려받고, 에이전트 창에서 시작된 다운로드의 상태와 저장 경로만 알려 주기 위해 사용합니다. 사용자의 다른 다운로드는 알려 주지 않습니다.
 

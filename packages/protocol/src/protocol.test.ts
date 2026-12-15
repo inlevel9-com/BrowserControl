@@ -9,6 +9,7 @@ import {
   isResponseFrame,
   methodEffect,
   parseRef,
+  waitOptionsError,
 } from "./index.ts";
 
 test("frame guards", () => {
@@ -17,6 +18,21 @@ test("frame guards", () => {
   assert.ok(isResponseFrame({ id: "1", error: { code: "timeout", message: "x" } }));
   assert.ok(isEventFrame({ event: "system.heartbeat" }));
   assert.ok(!isResponseFrame({ id: "1", method: "x", result: {} }));
+});
+
+test("wait options enforce thresholds and mode-specific readiness before dispatch", () => {
+  const element = (options: Record<string, unknown>) => waitOptionsError("tool.wait_for_element", { target: "#q", ...options });
+  assert.equal(element({ timeout_ms: 1, poll_ms: 16 }), undefined);
+  assert.equal(element({ timeout_ms: 300_000, poll_ms: 2000 }), undefined);
+  for (const invalid of [0, 300001, 4.5, Infinity, NaN, null, "200"]) {
+    assert.equal(element({ timeout_ms: invalid })?.data?.reason, "invalid_timeout");
+  }
+  for (const invalid of [15, 2001, 16.2, null]) assert.equal(element({ poll_ms: invalid })?.data?.reason, "invalid_poll");
+  assert.equal(element({ target: " " })?.data?.reason, "invalid_target");
+  assert.equal(element({ state: "unknown" })?.data?.reason, "invalid_state");
+  assert.equal(waitOptionsError("tool.navigate", { wait_until: "none" }), undefined);
+  assert.equal(waitOptionsError("tool.wait_for_navigation", { wait_until: "none" })?.data?.reason, "invalid_wait_until");
+  assert.equal(waitOptionsError("tool.wait_for_navigation", { url_includes: false })?.data?.reason, "invalid_url_filter");
 });
 
 test("browser detection", () => {

@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Let your AI agent use the browser you already use — with your logins, in a window you can watch and stop.</b><br/>
-  English · <a href="README.ko.md">한국어</a>
+  English · <a href="README.ko.md">한국어</a> · <a href="CHANGELOG.md">Release notes</a>
 </p>
 
 <p align="center">
@@ -18,6 +18,25 @@ something on the web. It opens a separate **Agent Window** in your own Chrome, E
 Brave, Arc or Dia, clicks and types like a person, uploads and downloads files, reads tables,
 records video if you want, and reports back. Every controlled tab shows a badge with a
 **Stop** button. Your own tabs stay untouched unless you lend one.
+
+## What's new
+
+**v1.2.0** · [Full notes and measurements](CHANGELOG.md) · [CLI examples](#watch-a-changing-page)
+
+| Task | What changed | Local test result |
+| --- | --- | ---: |
+| Read a page with slow images | Pass `--wait domcontentloaded` to `open` or `wait nav` to proceed when the DOM is ready. | `open` 1,614 ms → 118 ms |
+| Check an unchanged page | `snapshot --since` reports that the outline is unchanged. | JSON 779 → 215 bytes |
+| Read a page after a status line changes | Request the section to replace in the previous snapshot. | JSON 782 → 265 bytes |
+
+The time is the median of five `open` calls on a page with a 1.5-second image delay.
+The browser reads the page on every snapshot. The byte counts measure each response serialized as compact JSON.
+The defaults still wait for `load` and return a full outline.
+
+- **Input and Stop** — Element references stay unique across tabs, covered clicks are blocked, and Stop cancels queued actions.
+- **Existing scripts** — `open`, `back`, `forward` and `reload` now exit with code 1 on timeout. Check the tab before retrying.
+
+Existing users should [update the CLI and extension together](#update-an-existing-installation) after finishing active tasks.
 
 ## Contents
 
@@ -92,15 +111,17 @@ bctl --version
 
 **3. Load the extension in each browser you want the agent to use**
 
+In Chrome, [install BrowserControl from the Chrome Web Store](https://chromewebstore.google.com/detail/pddamahahikjnipeklhmnlapidcfjgfj) and skip to step 3 below.
+To load a build still under review or install from source, start at step 1 below. Enable only one copy per browser profile.
+
 1. Open the extensions page (`chrome://extensions`, `edge://extensions`, `whale://extensions`,
    `brave://extensions`; in Arc/Dia type `chrome://extensions` in the address bar).
 2. Turn on **Developer mode** → **Load unpacked** → choose `packages/extension/dist`.
 3. Click the BrowserControl icon. Optionally give it a label like `work-chrome`.
    It shows **Connected** once the helper is running (step 5 starts it).
 
-> The extension is under Chrome Web Store review. Until it is listed, use **Load unpacked**.
-> Version 1.1 adds the `downloads` permission; when you update an unpacked copy, click the
-> reload icon on the extensions page.
+> Version 1.1 added the `downloads` permission. If you already have an unpacked copy,
+> see [Update an existing installation](#update-an-existing-installation).
 
 **4. Teach your agent (install the skill)**
 
@@ -119,6 +140,23 @@ bctl doctor
 ```
 
 You want to see the helper running (`daemon`), at least one **connected browser**, and the skill installed.
+
+### Update an existing installation
+
+For a source installation, finish active tasks and run these commands from a clean BrowserControl checkout.
+`daemon stop` ends all open sessions.
+
+```sh
+git pull --ff-only &&
+pnpm install --frozen-lockfile &&
+pnpm build &&
+bctl daemon stop &&
+bctl daemon start
+```
+
+In each browser's extensions manager, check the version of the store installation or reload the unpacked extension.
+Use version 1.2.0 or later of both the CLI and extension for the new options. Check the connection with `bctl doctor`.
+If you use MCP, restart your client as well.
 
 ## Use it with Claude Code
 
@@ -326,12 +364,37 @@ bctl session stop $BCTL_SESSION            # closes the Agent Window
 Every command accepts `--session <id>` (or `BCTL_SESSION`), `--tab <id>`, and `--json`.
 `bctl <command> --help` lists the flags.
 
+### Watch a changing page
+
+Run this in an active session. This example uses `jq` to read the first response ID.
+
+```sh
+bctl open https://example.com --wait domcontentloaded
+bctl wait element "h1" --state visible --timeout 5000 --poll-ms 100
+snapshot=$(bctl snapshot --json)
+observation_id=$(printf '%s' "$snapshot" | jq -er '.observation_id')
+bctl snapshot --since "$observation_id" --json
+```
+
+Use the latest `observation_id` for the same session, tab and scope. Pass the new ID on the next request. Each call
+reads the page again. The response can be unchanged, a line patch, or a full outline
+when the comparison is unavailable or the patch would be larger. See the
+[patch format](docs/protocol.md#compact-snapshots). MCP accepts `since` on `browser_snapshot`,
+`wait_until` on `browser_open` and `browser_wait`, and `poll_ms` for element waits on `browser_wait`.
+
+Navigation and element waits exit with code 1 on timeout. Check the JSON result before
+continuing. A navigation may still finish after the timeout. For pages with slow images,
+`open` and `wait nav` accept `--wait domcontentloaded` to wait for the DOM event.
+Use `wait element` for a result that appears later.
+
 ## Safety
 
-- The agent acts only in its Agent Window and in tabs you explicitly lend. Lent tabs are
-  returned when the session ends and are never closed.
+- The agent acts in its Agent Window. At session end it returns tabs you lent. If the browser
+  cannot confirm a return, the extension leaves the window open and reports `unreturned_tabs`.
 - A **Stop** button on every controlled tab blocks further actions until you allow them again.
-- No command returns cookie values, passwords or tokens.
+- `cookies` omits values. Snapshots mask password fields and inputs marked for one-time codes,
+  card numbers or card verification codes. Page text, HTML, screenshots and debug output can
+  still contain sensitive information.
 - Downloads are reported only for the session that started them; your other downloads stay
   private.
 - Remote access is off until you pair a machine, listens on loopback by default, and every
@@ -373,6 +436,8 @@ pnpm e2e -- --browser "/Applications/Whale.app/Contents/MacOS/Whale"
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs typecheck, unit tests and the
 real-browser e2e suite on Linux, macOS and Windows (named-pipe IPC and process identity included).
+
+The [maintainer release guide in Korean](docs/release.ko.md) covers code review, versioning, extension ZIP checks and GitHub Releases.
 
 Docs: [architecture](docs/architecture.md), [protocol](docs/protocol.md),
 [browsers](docs/browsers.md), [skill](skill/SKILL.md).

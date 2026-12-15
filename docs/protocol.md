@@ -1,4 +1,7 @@
-# Wire protocol 1.1
+# Wire protocol 1.2
+
+Protocol 1.x peers can connect across minor versions. Use matching builds for compact
+snapshots, wait evidence and tab return warnings. An older extension can ignore new options.
 
 Frames (both links):
 
@@ -55,14 +58,14 @@ traversed for snapshots).
 | Method | Params (beyond scope) | Result highlights |
 | --- | --- | --- |
 | `tool.session_start` | `focused, width, height, incognito, controller` | `agent_window_id, active_tab_id` |
-| `tool.session_stop` | | `returned_tabs, closed_tabs` |
+| `tool.session_stop` | | `returned_tabs, closed_tabs, unreturned_tabs?` |
 | `tool.tab_list` | `scope: user\|agent\|all` | `tabs[{tab_id, window_id, title, url, active, scope, borrowed}]` |
 | `tool.tab_create` | `url, active` | `tab_id` |
 | `tool.tab_close` / `tab_select` / `tab_borrow` / `tab_return` | `tab_id` | |
 | `tool.window_resize` | `width, height` | |
 | `tool.navigate` | `url, wait_until, timeout_ms` | `url, title, status: complete\|timeout` |
 | `tool.navigate_back` / `navigate_forward` / `reload` | | same |
-| `tool.snapshot` | `mode: interactive\|full, max_chars, root` | `text, observation_id, ref_count, truncated, dialog?` |
+| `tool.snapshot` | `mode: interactive\|full, max_chars, root, since?` | `text, observation_id, ref_count, truncated, delta?, dialog?` |
 | `tool.find` | `query, limit` | `matches[{ref, role, name}]` |
 | `tool.get_text` / `get_html` | `target?, max_chars` | |
 | `tool.screenshot` | `target?, full_page?, format, quality` | base64 `data`, `via: cdp\|tabs_api` |
@@ -77,8 +80,8 @@ traversed for snapshots).
 | `tool.evaluate` | `expression, world, timeout_ms` | `value, type` |
 | `tool.console` | `since_seq, level, limit, clear` | `entries[], capturing` |
 | `tool.network` | `since_seq, filter, limit, clear, body_for` | `entries[], body?` |
-| `tool.wait_for_element` | `target, state, timeout_ms` | `matched, elapsed_ms` |
-| `tool.wait_for_navigation` | `url_includes, timeout_ms` | `url, reached` |
+| `tool.wait_for_element` | `target, state, timeout_ms, poll_ms?` | `matched, elapsed_ms, attached, visible` |
+| `tool.wait_for_navigation` | `url_includes, wait_until, timeout_ms` | `url, reached` |
 | `tool.dialog_status` / `dialog_handle` | `accept, text` | |
 | `tool.cookies` | `domain?` | names and flags only, never values |
 | `tool.pdf` | `landscape` | base64 PDF |
@@ -95,6 +98,42 @@ the chooser reports. Bytes travel inside the request, so the CLI's machine suppl
 
 Downloads are only listed for the session that caused them: started with `tool.download`, or
 triggered in a controlled tab (matched through `Page.downloadWillBegin` or the referrer).
+
+## Compact snapshots
+
+The extension keeps the most recent complete outline for each session in memory, up to
+200,000 UTF-16 code units. Send its `observation_id` as `since` to request a compact update.
+The extension captures the page again. It compares only the same tab, document, URL, title,
+mode, root and character limit. An expired ID, a truncated capture, or a patch larger than
+the outline produces a regular snapshot. This compares the rendered outline, so changes
+outside the requested scope or masked values may be absent.
+
+| Response | How to obtain the current outline |
+| --- | --- |
+| No `delta` | Use `text` directly. |
+| `delta.kind = "unchanged"` | Keep the outline with ID `delta.base_id`. |
+| `delta.kind = "patch"` | In the outline identified by `delta.base_id`, remove `delta.delete_count` lines starting at `delta.start_line` (1-based), then insert the lines from `text` at that position. An empty string inserts zero lines. |
+
+After applying the result, use its new `observation_id` on the next call. If the base
+is missing, call `snapshot` without `since`. A patch includes no unchanged context.
+A normal snapshot rebuilds the available refs. Use the latest refs for the current scope.
+
+## Readiness and errors
+
+- `tool.navigate` and `tool.wait_for_navigation` accept `load` (default) or
+  `domcontentloaded`. Only `tool.navigate` also accepts `none` to return after dispatch.
+  `url_includes` is a literal substring of the committed URL.
+- `tool.wait_for_element` checks the first CSS match or one previously resolved ref.
+  `visible` requires a rendered box and visibility checks. `hidden` includes absence,
+  and `detached` means absent. A known node removed from the DOM can satisfy either.
+  Invalid CSS, unknown refs and blocked inspection return errors. The default interval
+  is 100 ms (`poll_ms` accepts 16–2000).
+- Navigation and element waits accept `timeout_ms` from 1 to 300000. The CLI returns exit
+  code 1 for a timeout and keeps the result in JSON (`status: "timeout"`, `reached: "timeout"`
+  or `matched: false`). MCP marks it as a tool error. `attached` and `visible` reflect
+  the last completed element probe within the deadline. Both are null if none completed.
+- `unreturned_tabs` lists borrowed tabs whose return the browser could not confirm.
+  The extension leaves the former Agent Window open in that case.
 
 ## Remote link (CLI on another machine → daemon)
 
@@ -114,7 +153,7 @@ holds the secret by answering. Unknown client ids get the same handshake and fai
 frame. Remote callers cannot use `system.shutdown` or `remote.*`; sessions they start carry
 `remote: <name>` in the controller label shown on the tab overlay.
 
-Snapshot line format:
+## Snapshot line format
 
 ```
 - role "accessible name" @eN [attr=value …]

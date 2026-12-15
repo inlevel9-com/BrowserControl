@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>AI 에이전트가 내가 쓰던 브라우저를, 내 로그인 그대로, 지켜보고 멈출 수 있는 창에서 사용합니다.</b><br/>
-  <a href="README.md">English</a> · 한국어
+  <a href="README.md">English</a> · 한국어 · <a href="CHANGELOG.ko.md">업데이트 노트</a>
 </p>
 
 <p align="center">
@@ -17,6 +17,25 @@
 내 Chrome·Edge·Whale·Brave·Arc·Dia 안에 별도의 **에이전트 창**을 열고 사람처럼 클릭하고 입력하며,
 파일을 올리고 내려받고, 표를 읽고, 원하면 화면을 녹화한 뒤 결과를 알려줍니다. 제어 중인 탭에는 **중지(Stop)** 버튼이 달린 배지가 표시됩니다. 내가 빌려주지 않은
 탭은 건드리지 않습니다.
+
+## 이번 업데이트
+
+**v1.2.0** · [전체 업데이트 노트와 측정 방법](CHANGELOG.ko.md) · [명령어 예제](#페이지-변경-확인하기)
+
+| 작업 | 달라진 점 | 로컬 테스트 결과 |
+| --- | --- | ---: |
+| 이미지가 늦게 뜨는 페이지 읽기 | `open`과 `wait nav`에 `--wait domcontentloaded`를 주면 DOM이 준비될 때 진행합니다. | `open` 1,614ms → 118ms |
+| 변경 없는 화면 다시 확인하기 | `snapshot --since`로 변경이 없다는 결과만 받습니다. | JSON 779 → 215바이트 |
+| 검색 상태 한 줄이 바뀐 화면 읽기 | 직전 스냅샷과 비교해 교체할 구간을 받습니다. | JSON 782 → 265바이트 |
+
+이미지 응답을 1.5초 늦춘 페이지에서 `open` 명령을 5회 실행해 시간의 중앙값을 구했습니다.
+브라우저는 매번 페이지를 다시 읽습니다. 표의 바이트 수는 응답을 공백 없이 JSON으로 직렬화한 크기입니다.
+두 옵션을 생략하면 기존처럼 `load`까지 기다리고 전체 개요를 받습니다.
+
+- **입력과 중지** — 다른 탭의 요소 번호를 재사용하지 않고 가려진 버튼의 클릭을 막습니다. 중지를 누르면 전송 대기 중인 조작도 취소합니다.
+- **기존 자동화** — `open`, `back`, `forward`, `reload`가 시간 초과 시 종료 코드 1을 반환합니다. 재시도 전에 현재 탭을 확인하세요.
+
+기존 사용자는 작업을 마친 뒤 CLI와 확장 프로그램을 [함께 업데이트](#기존-설치-업데이트)하세요.
 
 ## 목차
 
@@ -91,15 +110,17 @@ bctl --version
 
 **3. 에이전트가 쓸 브라우저마다 확장 프로그램을 불러옵니다**
 
+Chrome에서는 [Chrome 웹 스토어에서 BrowserControl 설치](https://chromewebstore.google.com/detail/pddamahahikjnipeklhmnlapidcfjgfj) 후 아래 3번으로 이동하세요.
+스토어 심사 중인 버전을 사용하거나 소스에서 직접 설치하려면 아래 1번부터 진행하세요. 같은 프로필에서는 확장을 하나만 활성화하세요.
+
 1. 확장 프로그램 페이지를 엽니다 (`chrome://extensions`, `edge://extensions`, `whale://extensions`,
    `brave://extensions`. Arc·Dia는 주소창에 `chrome://extensions` 입력).
 2. **개발자 모드**를 켜고 → **압축해제된 확장 프로그램을 로드합니다** → `packages/extension/dist` 선택.
 3. BrowserControl 아이콘을 누릅니다. 원하면 `work-chrome` 같은 이름(label)을 붙이세요.
    연결 도우미가 켜지면(5단계에서 켜짐) **Connected**로 바뀝니다.
 
-> 확장 프로그램은 Chrome 웹 스토어 심사 중입니다. 등록 전까지는 위의 **압축해제된 확장 프로그램 로드** 방식으로 설치하세요.
-> 1.1 버전에서 `downloads`(다운로드) 권한이 추가되었습니다. 압축해제로 설치한 확장을 업데이트할 때는
-> 확장 프로그램 페이지에서 새로고침 아이콘을 누르세요.
+> 1.1 버전에서 `downloads`(다운로드) 권한이 추가되었습니다. 이미 설치했다면
+> [기존 설치 업데이트](#기존-설치-업데이트)를 참고하세요.
 
 **4. 에이전트에게 사용법을 알려줍니다 (스킬 설치)**
 
@@ -118,6 +139,23 @@ bctl doctor
 ```
 
 연결 도우미 실행 중(`daemon`), **연결된 브라우저** 1개 이상, 스킬 설치됨이 보이면 준비 완료입니다.
+
+### 기존 설치 업데이트
+
+소스에서 설치한 경우, 진행 중인 작업을 마치고 **로컬 변경이 없는** BrowserControl 폴더에서 실행하세요.
+`daemon stop`은 열린 세션을 모두 종료합니다.
+
+```sh
+git pull --ff-only &&
+pnpm install --frozen-lockfile &&
+pnpm build &&
+bctl daemon stop &&
+bctl daemon start
+```
+
+확장 프로그램 관리 화면에서 스토어 설치본은 버전을 확인하고, 소스 설치본은 새로고침 버튼을 누르세요.
+새 옵션은 CLI와 확장 프로그램 모두 1.2.0 이상에서 사용할 수 있습니다. `bctl doctor`로 연결을 확인하세요.
+MCP를 사용 중이면 클라이언트도 다시 시작하세요.
 
 ## Claude Code에서 사용하기
 
@@ -317,12 +355,36 @@ bctl session stop $BCTL_SESSION            # 에이전트 창 닫기
 모든 명령은 `--session <id>`(또는 `BCTL_SESSION`), `--tab <id>`, `--json`을 받습니다.
 `bctl <명령> --help`로 옵션을 볼 수 있습니다.
 
+### 페이지 변경 확인하기
+
+활성 세션에서 실행하세요. 아래 예제는 `jq`로 첫 응답의 ID를 읽습니다.
+
+```sh
+bctl open https://example.com --wait domcontentloaded
+bctl wait element "h1" --state visible --timeout 5000 --poll-ms 100
+snapshot=$(bctl snapshot --json)
+observation_id=$(printf '%s' "$snapshot" | jq -er '.observation_id')
+bctl snapshot --since "$observation_id" --json
+```
+
+같은 세션과 탭에서 직전 스냅샷의 `observation_id`를 `--since`에 넣으세요. 다음 조회에는 새 응답의 ID를 사용하세요.
+페이지를 다시 읽어 내용이 같으면 `unchanged`, 일부만 바뀌면 변경된 줄을 돌려줍니다.
+비교 기준이 달라졌거나 변경분이 더 크면 전체 개요를 보냅니다.
+[응답 형식](docs/protocol.md#compact-snapshots)과 [BrowserSkill 비교](docs/browserskill-comparison.ko.md)를 참고하세요.
+MCP에서는 `browser_snapshot`에 `since`, `browser_open`과 `browser_wait`에 `wait_until`, 요소를 기다리는 `browser_wait`에 `poll_ms`를 지정할 수 있습니다.
+
+페이지 이동이나 요소 대기 시간이 초과되면 CLI가 종료 코드 1을 반환합니다. 이동이 뒤늦게 끝날 수 있으니
+다시 실행하기 전에 탭 상태를 확인하세요. 이미지 로딩이 느리면 `open`이나 `wait nav`에
+`--wait domcontentloaded`를 지정하고, 나중에 표시되는 결과는 `wait element`로 기다리세요.
+
 ## 안전장치
 
-- 에이전트는 자기 에이전트 창과 내가 명시적으로 빌려준 탭에서만 동작합니다. 빌려준 탭은 세션이
-  끝나면 돌려받으며, 절대 닫히지 않습니다.
+- 세션이 끝나면 에이전트가 빌린 탭을 돌려보냅니다. 반환을 확인할 수 없으면 창을 열어 두고
+  `unreturned_tabs`에 해당 탭 번호를 표시합니다.
 - 제어 중인 모든 탭에 **Stop** 버튼이 있어, 다시 허락할 때까지 조작을 막습니다.
-- 어떤 명령도 쿠키 값, 비밀번호, 토큰을 반환하지 않습니다.
+- `cookies`는 쿠키 값을 제외합니다. 스냅샷은 비밀번호와 자동 완성 속성으로 표시된 일회용 인증번호,
+  카드 번호, 카드 보안 코드의 입력값을 가립니다. 페이지 본문, HTML, 스크린샷, 디버그 결과에는
+  민감한 정보가 남을 수 있습니다.
 - 다운로드는 그 세션이 시작한 것만 알려 줍니다. 내 다른 다운로드는 보이지 않습니다.
 - 원격 접속은 컴퓨터를 페어링하기 전까지 꺼져 있고, 기본적으로 루프백에서만 대기하며, 모든 연결은
   해당 컴퓨터의 페어링 비밀값을 증명해야 합니다. 언제든 취소(revoke)할 수 있습니다.
@@ -363,6 +425,8 @@ pnpm e2e -- --browser "/Applications/Whale.app/Contents/MacOS/Whale"
 
 CI([.github/workflows/ci.yml](.github/workflows/ci.yml))가 Linux, macOS, Windows에서 타입 검사,
 단위 테스트, 실제 브라우저 e2e 테스트를 돌립니다(Windows named-pipe IPC와 프로세스 식별 포함).
+
+[관리자용 배포 순서](docs/release.ko.md)에서 코드 리뷰, 버전 지정, 확장 ZIP 검증, GitHub Release 공개 명령을 확인하세요.
 
 문서: [architecture](docs/architecture.md), [protocol](docs/protocol.md),
 [browsers](docs/browsers.md), [skill](skill/SKILL.md)

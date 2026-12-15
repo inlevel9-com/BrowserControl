@@ -36,7 +36,8 @@ remote bctl ──TCP 52811, AES-GCM (paired)──────────┘
   serialised; different sessions run in parallel. Ended sessions leave a tombstone so a late
   CLI call gets `session_user_closed_window` instead of a generic not-found.
 - Effect gating: after the user presses **Stop** in the tab overlay, mutating tools are refused
-  with `user_aborted`; reads continue; `session resume` clears it.
+  with `user_aborted`. The daemon checks again at dispatch. A Stop counter prevents
+  `session resume` from releasing mutations queued before Stop. Reads can continue.
 - Liveness: the extension sends `system.heartbeat` every 20 s; silent peers are pinged and
   reaped after 75 s. Idle sessions stop after `BCTL_SESSION_IDLE_SECS` (default 1800).
 - Recordings: `record.frame` events are written to `~/.bctl/recordings/<id>.frames/` and
@@ -70,6 +71,8 @@ Plain MV3, bundled with esbuild, no framework.
 | `downloads.ts` | attributes `chrome.downloads` items to sessions, waits for completion |
 | `recorder.ts` | `Page.startScreencast` per session, frame acks, `record.frame` events |
 | `tools.ts` | `tool.*` handlers |
+| `snapshots.ts` | one in-memory outline per session and optional line patches |
+| `navigation.ts`, `element-wait.ts` | page lifecycle and element checks with deadlines |
 | `keys.ts` | key combo → CDP key events |
 | `content.ts` | control overlay with Stop button in controlled tabs |
 | `popup.ts` | status, port, label, instance id, sessions |
@@ -85,7 +88,8 @@ Design rules:
   the action returns with `dialog` set and every later call fails with `dialog_pending` until
   the agent decides it.
 - **Refs are stable per document.** The page agent keeps a `WeakMap<Element, ref>`, so the same
-  element keeps its `@eN` across snapshots until navigation.
+  element keeps its `@eN` across snapshots. Each session allocates new numbers across tabs
+  and documents. A scoped snapshot rebuilds the valid ref set within its scope.
 - **Sandbox.** Tools act only on tabs inside the session's Agent Window or explicitly borrowed
   tabs. Other sessions' windows are invisible. Borrowed tabs cannot be closed.
 

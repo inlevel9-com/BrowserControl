@@ -34,7 +34,8 @@ Never extract credentials, cookies values, tokens, or other secrets.
    bctl snapshot
    ```
    The snapshot is an outline with `@eN` refs on every interactive element. Refs stay valid until
-   the document navigates; after any navigation or big page change, snapshot again.
+   the document changes. Use refs from the latest snapshot in that tab. After navigation or a
+   major change, snapshot again.
 4. Act with refs (or CSS selectors), then verify the effect with another read.
 5. Always stop the session when the task ends, on success or failure, unless the user asked to
    keep the window open. Stopping returns borrowed tabs and closes the Agent Window.
@@ -50,12 +51,18 @@ When only one session exists, `--session` may be omitted (bctl says so on stderr
 | Need | Command |
 | --- | --- |
 | Outline with refs | `bctl snapshot` (`--full` adds all text, `--root @e5` limits scope) |
+| Check for changes | `bctl snapshot --since <observation_id> --json` with the same scope as the last snapshot |
 | Search for a control | `bctl find "sign in"` |
 | Visible text | `bctl text` / `bctl text @e7` / `bctl text "#main"` |
 | HTML | `bctl html [target] [--inner]` |
 | Screenshot | `bctl screenshot --out shot.png [--full-page] [--target @e3]` |
 | Tables as data | `bctl tables [target] [--index 0] [--format md\|csv\|tsv\|json] [--out file]` |
 | Page script | `bctl eval "document.title"` (promises awaited) |
+
+For compact snapshots, keep the last complete outline. When `delta.kind` is `unchanged`, reuse it.
+For `patch`, replace `delete_count` lines starting at `start_line` (1-based) with the lines in
+`text` (empty means delete only). Apply a patch only to the matching `base_id`. Without `delta`,
+use the full response. Always keep the new `observation_id`. If unsure, request a full snapshot.
 
 Prefer `bctl tables` over scraping text when the page shows a table or grid: spans are
 expanded and multi-row headers are joined (`Sales / Q1`).
@@ -73,6 +80,12 @@ expanded and multi-row headers are joined (`Sales / Q1`).
 | Hover menu | `bctl hover @e6` then snapshot |
 | Scroll | `bctl scroll --down 800` / `--bottom` / `bctl scroll-to @e9` |
 | Wait | `bctl wait element "#result"` / `bctl wait nav --url checkout` / `bctl wait ms 500` |
+
+For slow pages, use `open <url> --wait domcontentloaded` or `wait nav --wait domcontentloaded`,
+then wait for a specific result. `wait element` checks the first CSS match or one known ref.
+Choose `--state visible|hidden|attached|detached`, `--poll-ms 100`, and `--timeout 10000`.
+A timeout exits with code 1. Inspect the last `attached` and `visible` values in element wait JSON.
+A null value means no probe completed. Check the tab before repeating an action.
 
 ## Files and video
 

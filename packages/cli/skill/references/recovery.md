@@ -6,6 +6,9 @@ Every error has `code`, `message`, and often `data.reason` and `data.hint`. Read
 | --- | --- | --- |
 | `session_not_found`, `session_stopped`, `session_user_closed_window`, `session_browser_disconnected` | The session is gone | Report why; start a new session only if the task should continue |
 | `ref_not_found` | Refs expired (navigation) or wrong ref | `bctl snapshot`, use fresh refs |
+| `invalid_selector` | The browser cannot parse this CSS selector | Use standard CSS or a fresh ref |
+| `target_covered` | Another element would receive the input | Inspect the overlay or dialog and wait for the intended control |
+| `target_focus_lost` | Input was sent, then the field lost focus before Enter | Inspect the result before taking further action |
 | `selector_not_found` | CSS selector matched nothing | `bctl find` / snapshot and use a ref |
 | `target_hidden`, `target_disabled` | Element exists but is not actionable | Scroll, open the menu that reveals it, or wait; do not force a DOM click unless the user agrees |
 | `dialog_pending` | Native dialog open | `bctl dialog accept|dismiss`; never repeat the action |

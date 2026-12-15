@@ -60,7 +60,7 @@ import {
   type ToolSessionStopResult,
   type TypeParams,
   type WaitForElementParams,
-  type WaitForElementResult,
+  waitOptionsError,
   type WaitForNavigationParams,
   type WaitForNavigationResult,
   type WindowResizeParams,
@@ -69,6 +69,9 @@ import { Cdp, CdpError } from "./cdp";
 import type { DownloadTracker } from "./downloads";
 import type { Recorder } from "./recorder";
 import { parseKeyCombo } from "./keys";
+import { waitForElement } from "./element-wait";
+import { waitForNavigation } from "./navigation";
+import { SnapshotHistory } from "./snapshots";
 import { pageAgent, type PageOp } from "./page-agent";
 import { isRestrictedUrl, type Session, SessionManager, TabError } from "./sessions";
 
@@ -153,6 +156,8 @@ function disarmFileChooserHook(nonce: string): void {
 
 export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
   const { sessions, cdp, downloads, recorder } = deps;
+  const observations = new WeakMap<Session, SnapshotHistory>();
+  const nextRefs = new WeakMap<Session, number>();
 
   function session(p: SessionScoped): Session {
     const s = sessions.get(p?.session_id);
@@ -182,10 +187,12 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
   async function page<T = any>(t: chrome.tabs.Tab, op: PageOp, args: Record<string, unknown> = {}): Promise<T> {
     assertScriptable(t);
     await assertNoDialog(t.id!);
+    const owner = sessions.byWindow(t.windowId);
+    if (!owner) fail("permission_denied", "tab is no longer controlled", "tab_not_controlled");
     let results: chrome.scripting.InjectionResult[];
     try {
       results = await withTimeout(
-        chrome.scripting.executeScript({ target: { tabId: t.id! }, func: pageAgent, args: [op, args], world: "ISOLATED" }),
+        chrome.scripting.executeScript({ target: { tabId: t.id! }, func: pageAgent, args: [op, args, owner.id, nextRefs.get(owner) ?? 1], world: "ISOLATED", injectImmediately: true }),
         15_000,
         `page script ${op}`,
       );
@@ -199,18 +206,29 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
       }
       fail("internal", `page script failed: ${msg}`, "script_failed");
     }
-    const r = results[0]?.result as T;
-    if (r && typeof r === "object" && "error" in (r as object)) fail("internal", String((r as unknown as { error: string }).error));
+    const r = results[0]?.result as T & { nextRef?: number; targetError?: string; error?: string };
+    if (!r) fail("internal", `no result for ${op} in tab ${t.id}`, "script_failed");
+    if (r.error) fail("internal", r.error);
+    if (r.targetError) {
+      const target = op === "snapshot" ? args.root : args.target;
+      if (r.targetError === "invalid_selector") fail("invalid_params", `invalid CSS selector: ${target}`, r.targetError, "use standard CSS or a ref from bctl snapshot");
+      const isRef = r.targetError === "ref_not_found";
+      fail("not_found", `${isRef ? "ref" : "selector"} ${target} not found in tab ${t.id}`, r.targetError,
+        isRef ? "refs expire on navigation; run `bctl snapshot` again" : "check the selector with `bctl snapshot` or `bctl find`");
+    }
+    if (r.nextRef !== undefined) nextRefs.set(owner, r.nextRef);
     return r;
   }
 
   async function resolveTarget(t: chrome.tabs.Tab, target: string) {
+    if (!target) fail("invalid_params", "expected a ref or CSS selector", "invalid_target");
     const r = await page(t, "resolve", { target });
-    if (!r.found) {
-      const isRef = /^@?e\d+$/.test(target.trim());
-      fail("not_found", `${isRef ? "ref" : "selector"} ${target} not found in tab ${t.id}`, isRef ? "ref_not_found" : "selector_not_found", isRef ? "refs expire on navigation; run `bctl snapshot` again" : "check the selector with `bctl snapshot` or `bctl find`");
-    }
     return r as { x: number; y: number; width: number; height: number; visible: boolean; tag: string; description: string; disabled: boolean; covered: boolean };
+  }
+
+  function checkPointerTarget(r: Awaited<ReturnType<typeof resolveTarget>>): void {
+    if (!r.visible) fail("unsupported", `${r.description} is hidden or outside the viewport`, "target_hidden");
+    if (r.covered) fail("unsupported", `${r.description} is covered by another element`, "target_covered", "inspect the page for a dialog or overlay before continuing");
   }
 
   async function navigatedTo(t: chrome.tabs.Tab): Promise<string | undefined> {
@@ -243,22 +261,33 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
     return e instanceof CdpError && (e.reason === "cdp_attach_denied" || e.reason === "cdp_attach_failed" || e.reason === "debugger_conflict");
   }
 
-  async function waitTabComplete(tabId: number, timeoutMs: number, waitUntil: "none" | "load" | "domcontentloaded"): Promise<"complete" | "timeout"> {
-    if (waitUntil === "none") return "complete";
-    const deadline = Date.now() + timeoutMs;
-    // Give the navigation a moment to flip status to "loading".
-    await sleep(80);
-    while (Date.now() < deadline) {
-      const t = await chrome.tabs.get(tabId).catch(() => null);
-      if (!t) fail("not_found", `tab ${tabId} closed during navigation`, "tab_closed");
-      if (t.status === "complete") {
-        if (waitUntil === "domcontentloaded") return "complete";
-        return "complete";
-      }
-      if (cdp.pendingDialog(tabId)) return "complete";
-      await sleep(100);
-    }
-    return "timeout";
+  function validateWait(method: string, params: unknown): void {
+    const error = waitOptionsError(method, params as Record<string, unknown>);
+    if (error) throw new ToolError(error);
+  }
+
+  async function checkNavigationTab(s: Session, t: chrome.tabs.Tab): Promise<void> {
+    if (!sessions.canControl(s, t)) fail("permission_denied", "tab left the session during navigation", "tab_not_controlled");
+    await assertNoDialog(t.id!);
+  }
+
+  async function navigate(p: HistoryParams, dispatch: (id: number) => Promise<chrome.tabs.Tab | void>,
+    waitUntil: NavigateParams["wait_until"] = "load", url?: string): Promise<NavigateResult> {
+    validateWait("tool.navigate", p);
+    const { s, tab: t, tabId } = await tab(p);
+    await assertNoDialog(tabId);
+    const result = await waitForNavigation(t, {
+      timeoutMs: p.timeout_ms ?? 30_000, waitUntil,
+      dispatch: () => dispatch(tabId), checkTab: (current) => checkNavigationTab(s, current),
+    });
+    if (!result) fail("not_found", `tab ${tabId} closed during navigation`, "tab_closed");
+    const after = result.tab;
+    const pending = waitUntil === "none" || result.status === "timeout";
+    return {
+      tab_id: tabId, status: result.status,
+      url: (pending ? after.pendingUrl ?? url : undefined) ?? after.url ?? "",
+      title: pending && (after.pendingUrl || (url && after.url !== url)) ? undefined : after.title,
+    };
   }
 
   const tools: Record<string, ToolHandler> = {
@@ -278,6 +307,7 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
       const p = raw as SessionScoped;
       const s = sessions.get(p.session_id);
       if (!s) return { returned_tabs: [], closed_tabs: [] } satisfies ToolSessionStopResult;
+      s.interruptCount++;
       await recorder.stop(s.id).catch(() => undefined);
       const tabs = await sessions.controlledTabs(s);
       for (const t of tabs) if (t.id !== undefined) await cdp.detach(t.id);
@@ -285,9 +315,12 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
         await cdp.detach(id);
         deps.notifyControlled(id, null);
       }
+      const borrowed = [...s.borrowed.keys()];
       const r = await sessions.destroy(p.session_id);
-      for (const id of r.returned) deps.notifyControlled(id, null);
-      return { returned_tabs: r.returned, closed_tabs: r.closed } satisfies ToolSessionStopResult;
+      const unreturned = borrowed.filter((id) => !r.returned.includes(id));
+      // If a return failed, the former Agent Window stays open without control badges.
+      if (!r.closed.length) for (const t of tabs) if (t.id !== undefined) deps.notifyControlled(t.id, null);
+      return { returned_tabs: r.returned, closed_tabs: r.closed, ...(unreturned.length ? { unreturned_tabs: unreturned } : {}) } satisfies ToolSessionStopResult;
     },
 
     // ----------------------------------------------------------------------- tabs / window
@@ -301,7 +334,7 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
         if (t.id === undefined || t.windowId === undefined) continue;
         const inAgent = t.windowId === s.windowId;
         const otherAgent = !inAgent && sessions.byWindow(t.windowId) !== undefined;
-        if (otherAgent) continue;
+        if (otherAgent || (inAgent && !sessions.canControl(s, t))) continue;
         const tabScope: "user" | "agent" = inAgent ? "agent" : "user";
         if (scope === "agent" && tabScope !== "agent") continue;
         if (scope === "user" && tabScope !== "user") continue;
@@ -369,48 +402,33 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
     // ----------------------------------------------------------------------- navigation
     async "tool.navigate"(raw) {
       const p = raw as NavigateParams;
-      const { tab: t, tabId } = await tab(p);
-      await assertNoDialog(tabId);
       let url = p.url.trim();
       if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = `https://${url}`;
-      await chrome.tabs.update(tabId, { url });
-      const status = await waitTabComplete(tabId, p.timeout_ms ?? 30_000, p.wait_until ?? "load");
-      const after = await chrome.tabs.get(tabId);
-      void t;
-      return { tab_id: tabId, url: after.url ?? url, title: after.title, status } satisfies NavigateResult;
+      return navigate(p, (id) => chrome.tabs.update(id, { url }), p.wait_until, url);
     },
     async "tool.navigate_back"(raw) {
-      const p = raw as HistoryParams;
-      const { tabId } = await tab(p);
-      await chrome.tabs.goBack(tabId);
-      const status = await waitTabComplete(tabId, p.timeout_ms ?? 15_000, "load");
-      const after = await chrome.tabs.get(tabId);
-      return { tab_id: tabId, url: after.url ?? "", title: after.title, status } satisfies NavigateResult;
+      return navigate({ timeout_ms: 15_000, ...(raw as HistoryParams) }, (id) => chrome.tabs.goBack(id));
     },
     async "tool.navigate_forward"(raw) {
-      const p = raw as HistoryParams;
-      const { tabId } = await tab(p);
-      await chrome.tabs.goForward(tabId);
-      const status = await waitTabComplete(tabId, p.timeout_ms ?? 15_000, "load");
-      const after = await chrome.tabs.get(tabId);
-      return { tab_id: tabId, url: after.url ?? "", title: after.title, status } satisfies NavigateResult;
+      return navigate({ timeout_ms: 15_000, ...(raw as HistoryParams) }, (id) => chrome.tabs.goForward(id));
     },
     async "tool.reload"(raw) {
-      const p = raw as HistoryParams;
-      const { tabId } = await tab(p);
-      await chrome.tabs.reload(tabId);
-      const status = await waitTabComplete(tabId, p.timeout_ms ?? 30_000, "load");
-      const after = await chrome.tabs.get(tabId);
-      return { tab_id: tabId, url: after.url ?? "", title: after.title, status } satisfies NavigateResult;
+      return navigate(raw as HistoryParams, (id) => chrome.tabs.reload(id));
     },
 
     // ----------------------------------------------------------------------- reads
     async "tool.snapshot"(raw) {
       const p = raw as SnapshotParams;
-      const { tab: t, tabId } = await tab(p);
+      if (p.max_chars !== undefined && (!Number.isSafeInteger(p.max_chars) || p.max_chars < 1)) fail("invalid_params", "max_chars must be a positive integer", "invalid_max_chars");
+      const { s, tab: t, tabId } = await tab(p);
       const r = await page(t, "snapshot", { mode: p.mode ?? "interactive", max_chars: p.max_chars ?? 40_000, root: p.root });
       const dialog = cdp.pendingDialog(tabId);
-      return { tab_id: tabId, url: r.url, title: r.title, observation_id: r.observation_id, text: r.text, ref_count: r.refCount, truncated: r.truncated, ...(dialog ? { dialog } : {}) } satisfies SnapshotResult;
+      const history = observations.get(s) ?? new SnapshotHistory();
+      observations.set(s, history);
+      return history.capture(p, {
+        tab_id: tabId, url: r.url, title: r.title, observation_id: r.observation_id,
+        text: r.text, ref_count: r.refCount, truncated: r.truncated, ...(dialog ? { dialog } : {}),
+      } satisfies SnapshotResult, r.previousId);
     },
     async "tool.find"(raw) {
       const p = raw as FindParams;
@@ -472,7 +490,7 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
       const { tab: t, tabId } = await tab(p);
       const r = await resolveTarget(t, p.target);
       if (r.disabled) fail("unsupported", `${r.description} is disabled`, "target_disabled");
-      if (!r.visible) fail("unsupported", `${r.description} is not in the viewport after scrolling`, "target_hidden");
+      checkPointerTarget(r);
       let via: "cdp" | "dom" = "cdp";
       if (p.dom) via = "dom";
       else {
@@ -493,6 +511,7 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
       const p = raw as ClickParams;
       const { tab: t, tabId } = await tab(p);
       const r = await resolveTarget(t, p.target);
+      checkPointerTarget(r);
       try {
         await cdp.send(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
         return { tab_id: tabId, target: p.target, via: "cdp" } satisfies ActionResult;
@@ -503,7 +522,8 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
     },
     async "tool.fill"(raw) {
       const p = raw as FillParams;
-      const { tab: t, tabId } = await tab(p);
+      const { s, tab: t, tabId } = await tab(p);
+      const interrupts = s.interruptCount;
       const prep = await page(t, "prepare_fill", { target: p.target });
       if (!prep.found) fail("not_found", `target ${p.target} not found`, "ref_not_found");
       if (!prep.fillable) fail("unsupported", `${prep.description ?? p.target} is not fillable (${prep.reason ?? "not an input"})`, "target_not_fillable");
@@ -516,20 +536,30 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
             // insertText("") is a no-op; clear via select-all + delete.
             await pressKey(tabId, "Delete");
           }
-          const check = await page(t, "read_value", { target: p.target });
-          if (check.found && typeof check.value === "string" && check.value !== p.value && prep.kind !== "contenteditable") via = "dom";
+          const check = await page(t, "read_value", { target: `@${prep.ref}`, expected: p.value });
+          if (p.submit && !check.focused) {
+            fail("unsupported", "input was sent but the field lost focus before Enter", "target_focus_lost", "inspect the page before taking another action");
+          }
+          if (check.found && !check.matches && prep.kind !== "contenteditable") via = "dom";
         } catch (e) {
           if (!cdpUnavailable(e)) throw e;
           via = "dom";
         }
       }
-      if (via === "dom") await page(t, "fill_dom", { target: p.target, value: p.value });
+      if (via === "dom") {
+        await page(t, "fill_dom", { target: `@${prep.ref}`, value: p.value });
+        if (p.submit) {
+          const check = await page(t, "read_value", { target: `@${prep.ref}`, expected: p.value });
+          if (!check.focused) fail("unsupported", "field lost focus before Enter", "target_focus_lost", "inspect the page before taking another action");
+        }
+      }
       if (p.submit) {
+        if (s.interruptCount !== interrupts) fail("user_aborted", "input interrupted before Enter", "user_interrupt");
         try {
           await pressKey(tabId, "Enter");
         } catch (e) {
           if (!cdpUnavailable(e)) throw e;
-          await page(t, "click_dom", { target: `${p.target}` });
+          fail("unsupported", "field filled but Enter requires the debugger (CDP)", "cdp_unavailable");
         }
         await sleep(150);
       }
@@ -537,11 +567,15 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
     },
     async "tool.type"(raw) {
       const p = raw as TypeParams;
-      const { tabId } = await tab(p);
+      const { s, tabId } = await tab(p);
+      const interrupts = s.interruptCount;
       await assertNoDialog(tabId);
       try {
         if (p.delay_ms && p.delay_ms > 0) {
           for (const ch of p.text) {
+            // The tab can be returned or moved while we wait between characters.
+            await tab({ session_id: s.id, tab_id: tabId });
+            if (s.interruptCount !== interrupts) fail("user_aborted", "typing interrupted", "user_interrupt");
             await cdp.send(tabId, "Input.insertText", { text: ch });
             await sleep(p.delay_ms);
           }
@@ -556,7 +590,10 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
       const p = raw as PressParams;
       const { tab: t, tabId } = await tab(p);
       await assertNoDialog(tabId);
-      if (p.target) await page(t, "focus", { target: p.target });
+      if (p.target !== undefined) {
+        const focus = await page(t, "focus", { target: p.target });
+        if (!focus.focused) fail("unsupported", `cannot focus ${p.target}`, "target_not_focusable");
+      }
       try {
         await pressKey(tabId, p.key);
       } catch (e) {
@@ -682,29 +719,24 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
     // ----------------------------------------------------------------------- waits
     async "tool.wait_for_element"(raw) {
       const p = raw as WaitForElementParams;
-      const { tab: t, tabId } = await tab(p);
-      const start = Date.now();
-      const deadline = start + (p.timeout_ms ?? 10_000);
-      while (true) {
-        const r = await page(t, "wait_state", { target: p.target, state: p.state ?? "visible" }).catch(() => ({ matched: false }));
-        if (r.matched) return { tab_id: tabId, matched: true, elapsed_ms: Date.now() - start } satisfies WaitForElementResult;
-        if (Date.now() >= deadline) return { tab_id: tabId, matched: false, elapsed_ms: Date.now() - start } satisfies WaitForElementResult;
-        await sleep(150);
-      }
+      validateWait("tool.wait_for_element", p);
+      const { tabId } = await tab(p);
+      return waitForElement(tabId, p, async () => {
+        const { tab: current } = await tab({ session_id: p.session_id, tab_id: tabId });
+        return page(current, "wait_state", { target: p.target });
+      });
     },
     async "tool.wait_for_navigation"(raw) {
       const p = raw as WaitForNavigationParams;
-      const { tabId } = await tab(p);
-      const deadline = Date.now() + (p.timeout_ms ?? 15_000);
-      while (Date.now() < deadline) {
-        const t = await chrome.tabs.get(tabId).catch(() => null);
-        if (!t) fail("not_found", `tab ${tabId} closed`, "tab_closed");
-        const urlOk = p.url_includes ? (t.url ?? "").includes(p.url_includes) : true;
-        if (urlOk && t.status === "complete") return { tab_id: tabId, url: t.url ?? "", reached: "load" } satisfies WaitForNavigationResult;
-        await sleep(100);
-      }
-      const t = await chrome.tabs.get(tabId).catch(() => null);
-      return { tab_id: tabId, url: t?.url ?? "", reached: "timeout" } satisfies WaitForNavigationResult;
+      validateWait("tool.wait_for_navigation", p);
+      const { s, tab: t, tabId } = await tab(p);
+      const waitUntil = p.wait_until ?? "load";
+      const result = await waitForNavigation(t, {
+        timeoutMs: p.timeout_ms ?? 15_000, waitUntil, urlIncludes: p.url_includes,
+        checkTab: (current) => checkNavigationTab(s, current),
+      });
+      if (!result) fail("not_found", `tab ${tabId} closed`, "tab_closed");
+      return { tab_id: tabId, url: result.tab.url ?? "", reached: result.status === "timeout" ? "timeout" : waitUntil } satisfies WaitForNavigationResult;
     },
 
     // ----------------------------------------------------------------------- dialogs
@@ -767,6 +799,7 @@ export function buildTools(deps: ToolDeps): Record<string, ToolHandler> {
       // e.g. for a window that is not on screen).
       const r = await resolveTarget(t, p.target);
       if (r.disabled) fail("unsupported", `${r.description} is disabled`, "target_disabled");
+      checkPointerTarget(r);
       const nonce = Math.random().toString(36).slice(2, 10);
       await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", func: armFileChooserHook, args: [nonce] });
       let intercepting = false;

@@ -34,7 +34,8 @@ bctl tab return <tab-id>
   original window and index (or another normal window if the original closed).
 - The borrowed tab keeps its page, logins, and unsaved state. Verify the expected account or
   page state before acting; do not assume.
-- `tab close` is refused for borrowed tabs. Session stop returns every borrowed tab.
+- `tab close` is refused for borrowed tabs. Session stop tries to return every borrowed tab.
+  If it reports `unreturned_tabs`, tell the user which tabs need attention. Leave the window open.
 - Other sessions' Agent Windows are never listed; `--scope all` is this session's window plus
   user windows.
 

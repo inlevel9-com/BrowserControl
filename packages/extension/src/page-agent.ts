@@ -32,20 +32,46 @@ export interface SnapshotNode {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function pageAgent(op: PageOp, args: any): any {
+export function pageAgent(op: PageOp, args: any, sessionId: string, nextRef: number): any {
   type State = {
     refs: Map<string, Element>;
     byEl: WeakMap<Element, string>;
     next: number;
     observationId: string;
-    docKey: string;
+    sessionId: string;
   };
   const g = globalThis as unknown as { __bctl?: State };
-  const docKey = `${location.href}#${(document.documentElement as HTMLElement & { __bctlDoc?: number }).__bctlDoc ?? 0}`;
-  if (!g.__bctl || g.__bctl.docKey !== docKey) {
-    g.__bctl = { refs: new Map(), byEl: new WeakMap(), next: 1, observationId: "", docKey };
+  // A full navigation creates a fresh isolated world. A live search input
+  // can update the URL via replaceState without replacing its document.
+  if (!g.__bctl || g.__bctl.sessionId !== sessionId) {
+    g.__bctl = { refs: new Map(), byEl: new WeakMap(), next: nextRef, observationId: "", sessionId };
   }
   const S = g.__bctl;
+  // The session allocates refs across tabs and navigations. Existing elements
+  // keep their own ids, but a new document must never recycle an old target.
+  S.next = Math.max(S.next, nextRef);
+
+  const target = op === "snapshot" ? args.root : args.target;
+  let resolved: Element | null = null;
+  if (target !== undefined) {
+    if (typeof target !== "string" || !target.trim()) return { targetError: "invalid_selector" };
+    const ref = /^@?(e\d+)$/.exec(target.trim());
+    if (ref) {
+      const node = S.refs.get(ref[1]!);
+      if (!node && op !== "read_value") return { targetError: "ref_not_found" };
+      if (node?.isConnected && node.ownerDocument === document) resolved = node;
+    } else {
+      try {
+        resolved = document.querySelector(target);
+      } catch {
+        return { targetError: "invalid_selector" };
+      }
+    }
+    // A known node leaving the DOM is evidence for a wait. An unknown ref is not.
+    if (!resolved && op !== "wait_state" && op !== "read_value") {
+      return { targetError: ref ? "ref_not_found" : "selector_not_found" };
+    }
+  }
 
   const INTERACTIVE_TAGS = new Set(["a", "button", "input", "select", "textarea", "summary", "option", "label"]);
   const INTERACTIVE_ROLES = new Set([
@@ -62,12 +88,10 @@ export function pageAgent(op: PageOp, args: any): any {
   function isVisible(el: Element): boolean {
     if (!(el instanceof HTMLElement || el instanceof SVGElement)) return false;
     if (el.getAttribute("aria-hidden") === "true") return false;
-    const cs = getComputedStyle(el);
-    if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") return false;
+    if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
     if (el instanceof HTMLElement && el.hidden) return false;
     const r = el.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0 && !(el.tagName === "OPTION")) return false;
-    return true;
+    return r.width > 0 && r.height > 0;
   }
   function norm(s: string | null | undefined): string {
     return (s ?? "").replace(/\s+/g, " ").trim();
@@ -123,7 +147,7 @@ export function pageAgent(op: PageOp, args: any): any {
       const ph = norm(el.getAttribute("placeholder"));
       if (ph) return ph;
       const v = (el as HTMLInputElement).value;
-      if (role === "button" && v) return norm(v);
+      if (role === "button" && v && !sensitiveField(el)) return norm(v);
       return norm(el.getAttribute("name") || el.getAttribute("title"));
     }
     if (tag === "img") return norm(el.getAttribute("alt") || el.getAttribute("title"));
@@ -139,7 +163,7 @@ export function pageAgent(op: PageOp, args: any): any {
     const tag = el.tagName.toLowerCase();
     if (INTERACTIVE_TAGS.has(tag) && role !== "generic" && role !== "hidden" && role !== "label") return true;
     if (INTERACTIVE_ROLES.has(role)) return true;
-    if ((el as HTMLElement).isContentEditable) return true;
+    if ((el as HTMLElement).isContentEditable) return el.hasAttribute("contenteditable");
     const ti = el.getAttribute("tabindex");
     if (ti !== null && Number(ti) >= 0) return true;
     if (el.hasAttribute("onclick")) return true;
@@ -160,6 +184,10 @@ export function pageAgent(op: PageOp, args: any): any {
     S.refs.set(r, el);
     return r;
   }
+  function sensitiveField(el: Element): boolean {
+    if (el instanceof HTMLInputElement && el.type === "password") return true;
+    return /(?:^|\s)(?:current-password|new-password|one-time-code|cc-number|cc-csc)(?:\s|$)/i.test(el.getAttribute("autocomplete") ?? "");
+  }
   function extras(el: Element, role: string): string {
     const parts: string[] = [];
     const tag = el.tagName.toLowerCase();
@@ -172,7 +200,8 @@ export function pageAgent(op: PageOp, args: any): any {
       const inp = el as HTMLInputElement;
       const t = (inp.type || "text").toLowerCase();
       if (t === "checkbox" || t === "radio") parts.push(inp.checked ? "checked" : "unchecked");
-      else if (t !== "password" && inp.value) parts.push(`value=${JSON.stringify(inp.value.length > 60 ? `${inp.value.slice(0, 57)}…` : inp.value)}`);
+      else if (sensitiveField(el)) parts.push("masked");
+      else if (inp.value) parts.push(`value=${JSON.stringify(inp.value.length > 60 ? `${inp.value.slice(0, 57)}…` : inp.value)}`);
       if (t === "password") parts.push("type=password");
       if (inp.required) parts.push("required");
     }
@@ -191,31 +220,41 @@ export function pageAgent(op: PageOp, args: any): any {
     return parts.length ? ` [${parts.join(" ")}]` : "";
   }
 
-  function snapshot(mode: "interactive" | "full", maxChars: number, rootSel?: string): { text: string; refCount: number; truncated: boolean } {
-    let root: Element = document.body ?? document.documentElement;
-    if (rootSel) {
-      const r = resolveTarget(rootSel);
-      if (r) root = r;
-    }
+  function snapshot(mode: "interactive" | "full", maxChars: number): { text: string; refCount: number; truncated: boolean } {
+    const root = resolved ?? document.body ?? document.documentElement;
     S.observationId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     S.refs.clear();
+    // A heading from find or a table from tables might not emit a ref in
+    // the outline. Keep the scope usable for a subsequent snapshot --since.
+    if (resolved && S.byEl.has(resolved)) refFor(resolved);
     const lines: string[] = [];
     let refCount = 0;
     let chars = 0;
     let truncated = false;
     const seenText = new Set<string>();
     function push(depth: number, line: string): boolean {
-      if (chars + line.length + 1 > maxChars) {
+      const rendered = `${"  ".repeat(depth)}${line}`;
+      const length = rendered.length + (lines.length ? 1 : 0);
+      if (chars + length > maxChars) {
         truncated = true;
         return false;
       }
-      lines.push(`${"  ".repeat(depth)}${line}`);
-      chars += line.length + 1;
+      lines.push(rendered);
+      chars += length;
       return true;
     }
     function walk(el: Element, depth: number): void {
       if (truncated) return;
-      if (!isVisible(el)) return;
+      if (!isVisible(el)) {
+        // A boxless wrapper (display:contents or only positioned children)
+        // can still contain visible controls. Skip entire hidden subtrees.
+        if (el.getAttribute("aria-hidden") === "true" || (el instanceof HTMLElement && el.hidden)) return;
+        const style = getComputedStyle(el);
+        if (style.display === "none" || style.opacity === "0" || style.contentVisibility === "hidden") return;
+        for (const child of el.children) walk(child, depth);
+        if (el.shadowRoot) for (const child of el.shadowRoot.children) walk(child, depth);
+        return;
+      }
       const tag = el.tagName.toLowerCase();
       if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return;
       const role = roleOf(el);
@@ -223,20 +262,21 @@ export function pageAgent(op: PageOp, args: any): any {
       let emitted = false;
       if (interactive) {
         const ref = refFor(el);
+        if (!push(depth, `- ${role} ${JSON.stringify(nameOf(el, role))} @${ref}${extras(el, role)}`)) return;
         refCount++;
-        push(depth, `- ${role} ${JSON.stringify(nameOf(el, role))} @${ref}${extras(el, role)}`);
         emitted = true;
         if (tag === "select" || tag === "textarea" || tag === "input" || tag === "button" || role === "link") return; // leaf
       } else if (role === "heading" || role === "img" || role === "dialog" || role === "iframe") {
         const name = nameOf(el, role);
         if (name || role === "iframe") {
           const ref = role === "iframe" ? ` @${refFor(el)}` : "";
-          push(depth, `- ${role} ${JSON.stringify(name)}${ref}${extras(el, role)}`);
+          if (!push(depth, `- ${role} ${JSON.stringify(name)}${ref}${extras(el, role)}`)) return;
+          if (ref) refCount++;
           emitted = true;
           if (role !== "dialog") return;
         }
       } else if (["navigation", "main", "banner", "contentinfo", "complementary", "form", "table", "list", "listitem", "region", "article", "group"].includes(role)) {
-        const name = norm(el.getAttribute("aria-label")) || (role === "region" ? "" : "");
+        const name = norm(el.getAttribute("aria-label"));
         if (role !== "listitem" && role !== "group") {
           push(depth, `- ${role}${name ? ` ${JSON.stringify(name)}` : ""}`);
           emitted = true;
@@ -267,23 +307,11 @@ export function pageAgent(op: PageOp, args: any): any {
     return { text: lines.join("\n"), refCount, truncated };
   }
 
-  function resolveTarget(target: string): Element | null {
-    const m = /^@?e(\d+)$/.exec(target.trim());
-    if (m) {
-      const el = S.refs.get(`e${m[1]}`);
-      return el && el.isConnected ? el : null;
-    }
-    try {
-      return document.querySelector(target);
-    } catch {
-      return null;
-    }
-  }
   function centerOf(el: Element): { x: number; y: number; width: number; height: number; visible: boolean } {
     const rects = Array.from(el.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
     const r = rects[0] ?? el.getBoundingClientRect();
-    const x = r.left + Math.min(r.width / 2, Math.max(1, r.width / 2));
-    const y = r.top + Math.min(r.height / 2, Math.max(1, r.height / 2));
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
     const inView = x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight;
     return { x, y, width: r.width, height: r.height, visible: inView && r.width > 0 && r.height > 0 };
   }
@@ -292,12 +320,14 @@ export function pageAgent(op: PageOp, args: any): any {
     return `${role} ${JSON.stringify(nameOf(el, role))}`;
   }
   function hitOk(el: Element, x: number, y: number): boolean {
-    const top = document.elementFromPoint(x, y);
-    if (!top) return false;
-    if (top === el || el.contains(top) || top.contains(el)) return true;
-    // Labels/inputs: label click still reaches input
-    const topRoot = (top.getRootNode() as ShadowRoot).host;
-    if (topRoot && (topRoot === el || el.contains(topRoot))) return true;
+    let top = document.elementFromPoint(x, y);
+    while (top) {
+      if (top === el || el.contains(top)) return true;
+      if (top instanceof HTMLLabelElement && top.control === el) return true;
+      const inner: Element | null | undefined = top.shadowRoot?.elementFromPoint(x, y);
+      if (!inner || inner === top) break;
+      top = inner;
+    }
     return false;
   }
   function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): void {
@@ -311,8 +341,9 @@ export function pageAgent(op: PageOp, args: any): any {
     case "page_info":
       return { url: location.href, title: document.title, ready: document.readyState, scrollX, scrollY, innerWidth, innerHeight, observation_id: S.observationId };
     case "snapshot": {
-      const r = snapshot(args.mode ?? "interactive", args.max_chars ?? 40_000, args.root);
-      return { ...r, url: location.href, title: document.title, observation_id: S.observationId };
+      const previousId = S.observationId;
+      const r = snapshot(args.mode ?? "interactive", args.max_chars ?? 40_000);
+      return { ...r, previousId, nextRef: S.next, url: location.href, title: document.title, observation_id: S.observationId };
     }
     case "find": {
       const q = String(args.query ?? "").toLowerCase();
@@ -329,10 +360,10 @@ export function pageAgent(op: PageOp, args: any): any {
         if (hay.includes(q)) out.push({ ref: refFor(el), role, name });
       }
       if (!S.observationId) S.observationId = `${Date.now().toString(36)}`;
-      return { matches: out, observation_id: S.observationId };
+      return { matches: out, nextRef: S.next, observation_id: S.observationId };
     }
     case "resolve": {
-      const el = resolveTarget(args.target);
+      const el = resolved;
       if (!el) return { found: false };
       if (args.scroll !== false) {
         try {
@@ -343,25 +374,26 @@ export function pageAgent(op: PageOp, args: any): any {
       }
       const c = centerOf(el);
       const tag = el.tagName.toLowerCase();
-      const disabled = (el as HTMLButtonElement).disabled === true;
-      return { found: true, ...c, tag, description: describe(el), disabled, covered: c.visible ? !hitOk(el, c.x, c.y) : false };
+      const disabled = el.matches(":disabled") || el.getAttribute("aria-disabled") === "true";
+      const visible = c.visible && isVisible(el);
+      return { found: true, ...c, tag, description: describe(el), disabled, visible, covered: visible && !hitOk(el, c.x, c.y) };
     }
     case "get_html": {
-      const el = args.target ? resolveTarget(args.target) : document.documentElement;
+      const el = resolved ?? document.documentElement;
       if (!el) return { found: false };
       const html = args.outer === false ? el.innerHTML : el.outerHTML;
       const max = args.max_chars ?? 200_000;
       return { found: true, html: html.slice(0, max), truncated: html.length > max };
     }
     case "get_text": {
-      const el = args.target ? resolveTarget(args.target) : document.body;
+      const el = resolved ?? document.body;
       if (!el) return { found: false };
       const text = ((el as HTMLElement).innerText ?? el.textContent ?? "").replace(/\n{3,}/g, "\n\n").trim();
       const max = args.max_chars ?? 100_000;
       return { found: true, url: location.href, title: document.title, text: text.slice(0, max), truncated: text.length > max };
     }
     case "scroll": {
-      const el = args.target ? resolveTarget(args.target) : null;
+      const el = resolved;
       const scroller: Element | Window = el ?? window;
       if (args.to === "top") (scroller as Window).scrollTo?.({ top: 0 }) ?? ((scroller as Element).scrollTop = 0);
       else if (args.to === "bottom") {
@@ -384,32 +416,35 @@ export function pageAgent(op: PageOp, args: any): any {
       return { scroll_x: sx, scroll_y: sy, at_bottom: atBottom };
     }
     case "scroll_to": {
-      const el = resolveTarget(args.target);
+      const el = resolved;
       if (!el) return { found: false };
       el.scrollIntoView({ block: args.block ?? "center", behavior: "instant" as ScrollBehavior });
       return { found: true, ...centerOf(el) };
     }
     case "focus": {
-      const el = resolveTarget(args.target);
+      const el = resolved;
       if (!el) return { found: false };
       (el as HTMLElement).focus?.();
-      return { found: true, focused: document.activeElement === el };
+      return { found: true, focused: (el.getRootNode() as Document | ShadowRoot).activeElement === el };
     }
     case "prepare_fill": {
       // Focus and select existing content so a CDP Input.insertText replaces it.
-      const el = resolveTarget(args.target);
+      let el = resolved;
       if (!el) return { found: false };
-      const tag = el.tagName.toLowerCase();
-      const editable = (el as HTMLElement).isContentEditable;
-      if (!(tag === "input" || tag === "textarea" || editable)) {
+      if (!el.matches("input, textarea") && !(el as HTMLElement).isContentEditable) {
         // maybe a wrapper: find an inner editable
         const inner = el.querySelector("input, textarea, [contenteditable=''], [contenteditable='true']");
         if (!inner) return { found: true, fillable: false, description: describe(el) };
-        return pageAgent("prepare_fill", { target: `@${refFor(inner)}` });
+        el = inner;
       }
-      if ((el as HTMLInputElement).disabled || (el as HTMLInputElement).readOnly) return { found: true, fillable: false, reason: "disabled_or_readonly" };
+      const tag = el.tagName.toLowerCase();
+      if (el.matches(":disabled") || (el as HTMLInputElement).readOnly) return { found: true, fillable: false, reason: "disabled_or_readonly" };
       el.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior });
       (el as HTMLElement).focus();
+      const active = (el.getRootNode() as Document | ShadowRoot).activeElement;
+      if (active !== el && !(active instanceof HTMLElement && active.isContentEditable && active.contains(el))) {
+        return { found: true, fillable: false, reason: "focus_failed" };
+      }
       if (tag === "input" || tag === "textarea") {
         const inp = el as HTMLInputElement;
         try {
@@ -418,17 +453,17 @@ export function pageAgent(op: PageOp, args: any): any {
           /* type=email etc. may not support select() */
         }
         const t = (inp.type || "text").toLowerCase();
-        return { found: true, fillable: true, kind: t, ref: refFor(el), native_date: ["date", "time", "datetime-local", "month", "week", "color", "range", "file"].includes(t) };
+        return { found: true, fillable: true, kind: t, ref: refFor(el), nextRef: S.next, native_date: ["date", "time", "datetime-local", "month", "week", "color", "range", "file"].includes(t) };
       }
       const sel = getSelection();
       const range = document.createRange();
       range.selectNodeContents(el);
       sel?.removeAllRanges();
       sel?.addRange(range);
-      return { found: true, fillable: true, kind: "contenteditable", ref: refFor(el) };
+      return { found: true, fillable: true, kind: "contenteditable", ref: refFor(el), nextRef: S.next };
     }
     case "fill_dom": {
-      const el = resolveTarget(args.target);
+      const el = resolved;
       if (!el) return { found: false };
       const tag = el.tagName.toLowerCase();
       if (tag === "input" || tag === "textarea") {
@@ -448,13 +483,14 @@ export function pageAgent(op: PageOp, args: any): any {
       return { found: true, fillable: false };
     }
     case "read_value": {
-      const el = resolveTarget(args.target);
+      const el = resolved;
       if (!el) return { found: false };
       const v = (el as HTMLInputElement).value ?? (el as HTMLElement).textContent;
-      return { found: true, value: v };
+      const active = (el.getRootNode() as Document | ShadowRoot).activeElement;
+      return { found: true, matches: v === args.expected, focused: active === el };
     }
     case "click_dom": {
-      const el = resolveTarget(args.target) as HTMLElement | null;
+      const el = resolved as HTMLElement | null;
       if (!el) return { found: false };
       el.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior });
       const c = centerOf(el);
@@ -468,7 +504,7 @@ export function pageAgent(op: PageOp, args: any): any {
       return { found: true };
     }
     case "check_dom": {
-      const el = resolveTarget(args.target) as HTMLInputElement | null;
+      const el = resolved as HTMLInputElement | null;
       if (!el) return { found: false };
       const want = !!args.checked;
       if (el.tagName.toLowerCase() === "input" && (el.type === "checkbox" || el.type === "radio")) {
@@ -480,7 +516,7 @@ export function pageAgent(op: PageOp, args: any): any {
       return { found: true, checked: el.getAttribute("aria-checked") === "true" };
     }
     case "select_dom": {
-      const el = resolveTarget(args.target) as HTMLSelectElement | null;
+      const el = resolved as HTMLSelectElement | null;
       if (!el) return { found: false };
       if (el.tagName.toLowerCase() !== "select") return { found: true, is_select: false };
       const values: string[] = args.values ?? [];
@@ -499,19 +535,12 @@ export function pageAgent(op: PageOp, args: any): any {
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return { found: true, is_select: true, selected, missing };
     }
-    case "wait_state": {
-      const el = resolveTarget(args.target);
-      const state: string = args.state ?? "visible";
-      if (state === "attached") return { matched: !!el };
-      if (state === "detached") return { matched: !el };
-      if (state === "visible") return { matched: !!el && isVisible(el) };
-      if (state === "hidden") return { matched: !el || !isVisible(el) };
-      return { matched: false };
-    }
+    case "wait_state":
+      return { attached: !!resolved, visible: !!resolved && isVisible(resolved) };
     case "file_input": {
       // Find the <input type=file> a target stands for: the input itself, a label's control,
       // or a single file input inside the target.
-      const el = resolveTarget(args.target);
+      const el = resolved;
       if (!el) return { found: false };
       const isFile = (e: Element | null | undefined): e is HTMLInputElement => !!e && e.tagName === "INPUT" && (e as HTMLInputElement).type.toLowerCase() === "file";
       let input: HTMLInputElement | null = null;
@@ -522,10 +551,10 @@ export function pageAgent(op: PageOp, args: any): any {
         if (inner.length === 1) input = inner[0] as HTMLInputElement;
       }
       if (!input) return { found: true, kind: "other", description: describe(el) };
-      return { found: true, kind: "input", ref: refFor(input), multiple: input.multiple, accept: input.accept, disabled: input.disabled, description: describe(input) };
+      return { found: true, kind: "input", ref: refFor(input), nextRef: S.next, multiple: input.multiple, accept: input.accept, disabled: input.disabled, description: describe(input) };
     }
     case "set_files": {
-      const el = resolveTarget(args.target) as HTMLInputElement | null;
+      const el = resolved as HTMLInputElement | null;
       if (!el) return { found: false };
       if (el.tagName !== "INPUT" || el.type.toLowerCase() !== "file") return { found: true, ok: false, reason: "not_file_input" };
       const files: Array<{ name: string; mime?: string; data: string }> = args.files ?? [];
@@ -543,7 +572,7 @@ export function pageAgent(op: PageOp, args: any): any {
       return { found: true, ok: true, names: Array.from(el.files ?? []).map((f) => f.name), multiple: el.multiple };
     }
     case "link_url": {
-      const el = resolveTarget(args.target);
+      const el = resolved;
       if (!el) return { found: false };
       const a = (el.closest("a[href]") ?? el.querySelector("a[href]")) as HTMLAnchorElement | null;
       if (!a) return { found: true, url: null, description: describe(el) };
@@ -551,7 +580,7 @@ export function pageAgent(op: PageOp, args: any): any {
     }
     case "tables": {
       const maxRows: number = args.max_rows ?? 500;
-      const scope: Element | null = args.target ? resolveTarget(args.target) : document.body;
+      const scope: Element | null = resolved ?? document.body;
       if (!scope) return { found: false };
       const SEL = "table, [role=table], [role=grid], [role=treegrid]";
       let candidates: Element[] = scope.matches(SEL) ? [scope] : Array.from(scope.querySelectorAll(SEL));
@@ -647,7 +676,7 @@ export function pageAgent(op: PageOp, args: any): any {
           truncated: body.length > maxRows,
         });
       }
-      return { found: true, url: location.href, tables };
+      return { found: true, url: location.href, tables, nextRef: S.next };
     }
     default:
       return { error: `unknown op ${op}` };

@@ -43,6 +43,7 @@ import { runMcpServer, mcpConfigSnippet } from "./mcp";
 import { forgetRemoteClient, formatPairing, newClient, parsePairing, readServerConfig, remoteTarget, saveRemoteClient, writeServerConfig } from "./remote";
 import { Daemon, pidAlive, readDaemonInfo } from "./daemon/daemon";
 import { runDoctor } from "./doctor";
+import { describeSnapshot, waitTimeout } from "./observations";
 import { logPath } from "./paths";
 import { harnesses, installSkill } from "./skill-install";
 import { VERSION } from "./version";
@@ -124,9 +125,10 @@ async function sessionId(): Promise<string> {
   throw new RpcFailure({ code: "invalid_params", message: `${list.sessions.length} sessions are active; pass --session <id>`, data: { reason: "session_ambiguous", hint: `active: ${list.sessions.map((s) => s.session_id).join(", ")}` } });
 }
 async function tool<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  const timeoutMs = waitTimeout(method, params);
   const session_id = await sessionId();
   const tab = g().tab;
-  return rpc<T>(method, { session_id, ...(tab !== undefined ? { tab_id: tab } : {}), ...params });
+  return rpc<T>(method, { session_id, ...(tab !== undefined ? { tab_id: tab } : {}), ...params }, { timeoutMs });
 }
 function actionLine(r: ActionResult, verb: string): string {
   let s = `${verb} ${r.target} via ${r.via}`;
@@ -307,7 +309,8 @@ session
       }
       const sid = id ?? (await sessionId());
       const r = await rpc<SessionStopResult>("session.stop", { session_id: sid });
-      out(r, () => `session ${sid} stopped (returned ${r.returned_tabs.length} borrowed tab(s), closed ${r.closed_tabs.length})`);
+      out(r, () => `session ${sid} stopped (returned ${r.returned_tabs.length} borrowed tab(s), closed ${r.closed_tabs.length})` +
+        (r.unreturned_tabs?.length ? `\nCould not confirm return of tab(s) ${r.unreturned_tabs.join(", ")}. Check the former Agent Window.` : ""));
     });
   });
 session
@@ -384,6 +387,7 @@ program
 // --------------------------------------------------------------------------- navigation
 
 function navOut(r: NavigateResult, verb: string): void {
+  if (r.status === "timeout") process.exitCode = 1;
   out(r, () => `${verb} ${r.url}${r.title ? ` — ${r.title}` : ""}${r.status === "timeout" ? " (still loading)" : ""}`);
 }
 program
@@ -392,7 +396,7 @@ program
   .alias("goto")
   .description("navigate the active tab to a URL")
   .addOption(new Option("--wait <until>", "none | load | domcontentloaded").choices(["none", "load", "domcontentloaded"]).default("load"))
-  .option("--timeout <ms>", "navigation timeout", (v) => Number(v), 30000)
+  .option("--timeout <ms>", "navigation timeout (1–300000)", Number, 30000)
   .action(async (url: string, o: { wait: "none" | "load" | "domcontentloaded"; timeout: number }) => {
     await run(async () => navOut(await tool<NavigateResult>("tool.navigate", { url, wait_until: o.wait, timeout_ms: o.timeout }), "opened"));
   });
@@ -409,14 +413,11 @@ program
   .option("--full", "include all visible text, not only interactive elements and headings")
   .option("--root <target>", "limit to a subtree (ref or CSS selector)")
   .option("--max-chars <n>", "truncate output", (v) => Number(v), 40000)
-  .action(async (o: { full?: boolean; root?: string; maxChars: number }) => {
+  .option("--since <observation-id>", "show changes since the last snapshot, or a full outline if unavailable")
+  .action(async (o: { full?: boolean; root?: string; maxChars: number; since?: string }) => {
     await run(async () => {
-      const r = await tool<SnapshotResult>("tool.snapshot", { mode: o.full ? "full" : "interactive", root: o.root, max_chars: o.maxChars });
-      out(r, () => {
-        let s = `# ${r.title}\n# ${r.url}  (tab ${r.tab_id}, ${r.ref_count} refs, observation ${r.observation_id}${r.truncated ? ", TRUNCATED" : ""})\n${r.text}`;
-        if (r.dialog) s += `\n! ${r.dialog.type} dialog open: ${JSON.stringify(r.dialog.message)}`;
-        return s;
-      });
+      const r = await tool<SnapshotResult>("tool.snapshot", { mode: o.full ? "full" : "interactive", root: o.root, max_chars: o.maxChars, since: o.since });
+      out(r, () => describeSnapshot(r));
     });
   });
 program
@@ -613,10 +614,11 @@ const wait = program.command("wait").description("wait for an element, a navigat
 wait
   .command("element <target>")
   .addOption(new Option("--state <state>", "visible | hidden | attached | detached").choices(["visible", "hidden", "attached", "detached"]).default("visible"))
-  .option("--timeout <ms>", "", (v) => Number(v), 10000)
-  .action(async (target: string, o: { state: string; timeout: number }) => {
+  .option("--timeout <ms>", "inspection budget (1–300000)", Number, 10000)
+  .option("--poll-ms <ms>", "interval between probes (16–2000)", Number, 100)
+  .action(async (target: string, o: { state: string; timeout: number; pollMs: number }) => {
     await run(async () => {
-      const r = await tool<WaitForElementResult>("tool.wait_for_element", { target, state: o.state, timeout_ms: o.timeout });
+      const r = await tool<WaitForElementResult>("tool.wait_for_element", { target, state: o.state, timeout_ms: o.timeout, poll_ms: o.pollMs });
       out(r, () => (r.matched ? `${target} is ${o.state} after ${r.elapsed_ms}ms` : `timeout: ${target} not ${o.state} after ${r.elapsed_ms}ms`));
       if (!r.matched) process.exitCode = 1;
     });
@@ -625,10 +627,11 @@ wait
   .command("nav")
   .alias("navigation")
   .option("--url <substring>", "wait until the URL contains this")
-  .option("--timeout <ms>", "", (v) => Number(v), 15000)
-  .action(async (o: { url?: string; timeout: number }) => {
+  .addOption(new Option("--wait <until>", "load | domcontentloaded").choices(["load", "domcontentloaded"]).default("load"))
+  .option("--timeout <ms>", "navigation timeout (1–300000)", Number, 15000)
+  .action(async (o: { url?: string; wait: string; timeout: number }) => {
     await run(async () => {
-      const r = await tool<WaitForNavigationResult>("tool.wait_for_navigation", { url_includes: o.url, timeout_ms: o.timeout });
+      const r = await tool<WaitForNavigationResult>("tool.wait_for_navigation", { url_includes: o.url, wait_until: o.wait, timeout_ms: o.timeout });
       out(r, () => `${r.reached}: ${r.url}`);
       if (r.reached === "timeout") process.exitCode = 1;
     });

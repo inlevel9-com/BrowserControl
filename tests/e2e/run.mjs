@@ -74,8 +74,21 @@ function findBrowser() {
 
 // ---- fixture site
 const fixtures = join(here, "fixtures");
+// Hold an image open until the test releases it. DOMContentLoaded can fire
+// while load is pending, independent of browser/CI speed.
+const pendingImages = new Set();
 const site = createServer((req, res) => {
   const url = new URL(req.url, "http://x");
+  if (url.pathname === "/loading") {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end('<!doctype html><title>Loading fixture</title><h1>Ready</h1><img src="/pending-image">');
+    return;
+  }
+  if (url.pathname === "/pending-image") {
+    pendingImages.add(res);
+    res.once("close", () => pendingImages.delete(res));
+    return;
+  }
   if (url.pathname === "/download/report.csv") {
     res.writeHead(200, { "content-type": "text/csv", "content-disposition": 'attachment; filename="report.csv"' });
     res.end("name,score\nAnn,90\n");
@@ -113,6 +126,17 @@ async function bctl(...a) {
   } catch (e) {
     throw new Error(`bctl ${a.join(" ")} failed: ${(e.stdout || "").trim()} ${(e.stderr || "").trim()}`);
   }
+}
+async function bctlTimeout(...a) {
+  try {
+    await execFileP(process.execPath, [bctlBin, "--json", ...a], { env });
+  } catch (e) {
+    assert.equal(e.code, 1, e.stderr);
+    const value = JSON.parse(e.stdout);
+    assert.ok(!value.error, e.stdout);
+    return value;
+  }
+  throw new Error(`expected timeout for bctl ${a.join(" ")}`);
 }
 async function bctlFail(...a) {
   return bctlFailEnv(env, ...a);
@@ -203,10 +227,7 @@ for (let i = 0; i < 50; i++) {
   }
 }
 
-// ---- browser with the unpacked extension, pointed at our daemon port via build-time default override:
-// the extension reads the port from storage; a fresh profile has none, so we pass it with a managed policy-free trick:
-// we start Chrome once, then set the port through the popup page? Simpler: the extension's default port is 52810,
-// so for e2e we build with BCTL_DAEMON_WS_URL. Here we instead run the daemon on the default port when free.
+// ---- real browser with the unpacked extension and isolated profile
 const browser = findBrowser();
 const chromeArgs = [
   `--user-data-dir=${profile}`,
@@ -216,6 +237,8 @@ const chromeArgs = [
   "--no-default-browser-check",
   "--disable-features=TranslateUI,OptimizationHints",
   "--window-size=1200,900",
+  // Keep the temporary profile independent of the user's macOS login keychain.
+  ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
   // GitHub's Ubuntu runners restrict user namespaces, which Chromium's sandbox needs.
   ...(process.platform === "linux" && process.env.CI ? ["--no-sandbox"] : []),
   ...(headful ? [] : ["--headless=new"]),
@@ -280,6 +303,60 @@ try {
     assert.ok(!snap.text.includes("hidden-input"));
   });
 
+  await step("compact snapshots return exact changes or fall back to the full outline", async () => {
+    const first = await bctl("snapshot", ...S());
+    const same = await bctl("snapshot", "--since", first.observation_id, ...S());
+    assert.deepEqual(same.delta, { kind: "unchanged", base_id: first.observation_id });
+    assert.equal(same.text, "");
+    assert.notEqual(same.observation_id, first.observation_id);
+    await bctl("eval", "document.getElementById('status').textContent = 'changed'", ...S());
+    const patch = await bctl("snapshot", "--since", same.observation_id, ...S());
+    assert.equal(patch.delta?.kind, "patch");
+    assert.equal(patch.delta.base_id, same.observation_id);
+    assert.match(patch.text, /changed/);
+    const lines = first.text.split("\n");
+    lines.splice(patch.delta.start_line - 1, patch.delta.delete_count, ...patch.text.split("\n"));
+    const stale = await bctl("snapshot", "--since", first.observation_id, ...S());
+    assert.equal(stale.delta, undefined);
+    assert.equal(stale.text, lines.join("\n"));
+    console.log(`   snapshot JSON bytes: full=${Buffer.byteLength(JSON.stringify(stale))} unchanged=${Buffer.byteLength(JSON.stringify(same))} patch=${Buffer.byteLength(JSON.stringify(patch))}`);
+    const scoped = await bctl("snapshot", "--since", stale.observation_id, "--root", "#search", ...S());
+    assert.equal(scoped.delta, undefined);
+    assert.match(scoped.text, /Search/);
+    assert.doesNotMatch(scoped.text, /changed/);
+    const limited = await bctl("snapshot", "--max-chars", "75", ...S());
+    assert.ok(limited.truncated && limited.text.length <= 75);
+    assert.equal(limited.ref_count, (limited.text.match(/@e\d+/g) ?? []).length);
+  });
+
+  await step("invalid selectors and missing targets cannot widen a read or redirect input", async () => {
+    for (const args of [["click", "button:has-text('Go')"], ["wait", "element", "[", "--state", "detached"], ["snapshot", "--root", "["]]) {
+      const err = await bctlFail(...args, ...S());
+      assert.equal(err.code, "invalid_params");
+      assert.equal(err.data.reason, "invalid_selector");
+    }
+    for (const args of [["snapshot", "--root", "#nope"], ["scroll", "--target", "#nope"], ["press", "x", "--target", "#nope"]]) {
+      assert.equal((await bctlFail(...args, ...S())).data.reason, "selector_not_found");
+    }
+    assert.equal((await bctlFail("press", "x", "--target", "#status", ...S())).data.reason, "target_not_focusable");
+    assert.equal((await bctlFail("wait", "element", "@e999", "--state", "hidden", ...S())).data.reason, "ref_not_found");
+    assert.equal((await bctlFail("wait", "element", "#q", "--poll-ms", "0", ...S())).data.reason, "invalid_poll");
+    assert.equal((await bctlFail("open", `${base}/second.html`, "--timeout", "NaN", ...S())).data.reason, "invalid_timeout");
+  });
+
+  await step("a scoped heading ref survives a repeat capture", async () => {
+    const heading = (await bctl("find", "Fixture home", ...S())).matches[0];
+    const root = `@${heading.ref}`;
+    const snap = await bctl("snapshot", "--root", root, ...S());
+    const update = await bctl("snapshot", "--root", root, "--since", snap.observation_id, ...S());
+    assert.equal(update.delta?.kind, "unchanged");
+  });
+
+  await step("Shift inserts the requested characters through trusted key events", async () => {
+    for (const combo of ["Shift+a", "Shift+1", "Shift+;", "Shift+="]) await bctl("press", combo, "--target", "#q", ...S());
+    assert.equal((await bctl("text", "#status", ...S())).text, "typed:A!:+");
+  });
+
   await step("find", async () => {
     const r = await bctl("find", "alert", ...S());
     assert.equal(r.matches.length, 1);
@@ -319,6 +396,34 @@ try {
     assert.equal(c.checked, true);
   });
 
+  await step("editing a live search field can update the URL without losing the typed value", async () => {
+    await bctl("eval", `document.querySelector('#q').addEventListener('input', () => history.replaceState({}, '', '?search'), { once: true })`, ...S());
+    const result = await bctl("fill", "#q", "live search", ...S());
+    assert.equal(result.via, "cdp");
+    assert.match(result.navigated_to, /\?search$/);
+    assert.equal((await bctl("text", "#status", ...S())).text, "typed:live search");
+    await bctl("eval", "history.replaceState({}, '', '/')", ...S());
+  });
+
+  await step("fill --submit stops if a native input moves focus to another button", async () => {
+    await bctl("eval", `(() => {
+      const wrap = document.createElement("div");
+      wrap.id = "date-test";
+      wrap.innerHTML = '<input type="date"><button type="button">Other action</button>';
+      document.body.append(wrap);
+      const button = wrap.querySelector("button");
+      wrap.querySelector("input").onchange = () => button.focus();
+      button.onclick = () => button.textContent = "clicked";
+    })()`, ...S());
+    try {
+      const err = await bctlFail("fill", "#date-test input", "2026-12-15", "--submit", ...S());
+      assert.equal(err.data.reason, "target_focus_lost");
+      assert.equal((await bctl("text", "#date-test button", ...S())).text, "Other action");
+    } finally {
+      await bctl("eval", "document.querySelector('#date-test').remove()", ...S());
+    }
+  });
+
   await step("contenteditable fill", async () => {
     await bctl("fill", "#editor", "new content", ...S());
     const t = await bctl("text", "#editor", ...S());
@@ -338,6 +443,8 @@ try {
     assert.equal(r.dialog?.type, "alert");
     const blocked = await bctlFail("snapshot", ...S());
     assert.equal(blocked.code, "dialog_pending");
+    const wait = await bctlFail("wait", "element", "#missing", "--state", "hidden", ...S());
+    assert.equal(wait.code, "dialog_pending");
     const st = await bctl("dialog", "status", ...S());
     assert.equal(st.dialog.message, "hello from fixture");
     await bctl("dialog", "accept", ...S());
@@ -372,6 +479,34 @@ try {
     assert.equal(r.matched, true);
   });
 
+  await step("element waits distinguish hidden, missing, detached and timed out", async () => {
+    const hidden = await bctl("wait", "element", "#hidden-input", "--state", "hidden", "--poll-ms", "25", ...S());
+    assert.ok(hidden.matched && hidden.attached && !hidden.visible);
+    const absent = await bctl("wait", "element", "#missing", "--state", "detached", ...S());
+    assert.ok(absent.matched && !absent.attached && !absent.visible);
+    const timeout = await bctlTimeout("wait", "element", "#hidden-input", "--timeout", "400", ...S());
+    assert.deepEqual([timeout.matched, timeout.attached, timeout.visible], [false, true, false]);
+    const snap = await bctl("snapshot", ...S());
+    const ref = /button "Show later" (@e\d+)/.exec(snap.text)[1];
+    await bctl("eval", "document.querySelector('#later').remove()", ...S());
+    const detached = await bctl("wait", "element", ref, "--state", "detached", ...S());
+    assert.ok(detached.matched && !detached.attached && !detached.visible);
+  });
+
+  await step("covered targets reject pointer input and protected autocomplete values stay masked", async () => {
+    await bctl("eval", `document.body.insertAdjacentHTML("beforeend", '<div id="extra" style="display:contents"><input autocomplete="section-test billing cc-number" value="private-card" /><input autocomplete="one-time-code" value="private-otp"><input type="password" value="private-pass"><input value="public-text"><button style="position:fixed;left:40px;top:40px">Fixed control</button><div id="cover" style="position:fixed;inset:0;z-index:42"></div></div>')`, ...S());
+    try {
+      const snap = await bctl("snapshot", "--full", "--root", "#extra", ...S());
+      assert.doesNotMatch(snap.text, /private-/);
+      assert.match(snap.text, /public-text/);
+      assert.match(snap.text, /Fixed control/);
+      assert.equal((await bctlFail("click", "#go", ...S())).data.reason, "target_covered");
+      assert.equal((await bctlFail("hover", "#go", ...S())).data.reason, "target_covered");
+    } finally {
+      await bctl("eval", "document.querySelector('#extra').remove()", ...S());
+    }
+  });
+
   await step("eval", async () => {
     const r = await bctl("eval", "document.title + ':' + (1+2)", ...S());
     assert.equal(r.value, "BrowserControl Fixture:3");
@@ -391,8 +526,13 @@ try {
   });
 
   await step("tabs: new, list, select, close", async () => {
+    const prev = await bctl("snapshot", ...S());
+    const link = /link "Second page" (@e\d+)/.exec(prev.text)[1];
     const t = await bctl("tab", "new", `${base}/second.html`, ...S());
-    await sleep(500);
+    await bctl("wait", "nav", "--url", "/second.html", ...S());
+    const next = await bctl("snapshot", "--since", prev.observation_id, ...S());
+    assert.equal(next.delta, undefined);
+    assert.equal((await bctlFail("wait", "element", link, "--state", "detached", ...S())).data.reason, "ref_not_found");
     const list = await bctl("tab", "list", "--scope", "agent", ...S());
     assert.equal(list.tabs.length, 2);
     assert.equal(list.active_tab_id, t.tab_id);
@@ -421,7 +561,57 @@ try {
     await bctl("tab", "return", String(target.tab_id), ...S());
     const after = await bctl("tab", "list", "--scope", "user", ...S());
     assert.ok(after.tabs.some((t) => t.tab_id === target.tab_id));
-    await bctl("session", "stop", other.session_id);
+    await bctl("tab", "borrow", String(target.tab_id), "--session", other.session_id);
+    const borrowed = ["--session", other.session_id, "--tab", String(target.tab_id)];
+    await bctl("open", base + "/", ...borrowed);
+    await bctl("eval", `(() => {
+      const input = document.querySelector("#q");
+      input.focus();
+      input.oninput = () => fetch("/api/ping?typed=" + input.value);
+    })()`, ...borrowed);
+    // Signal the first actual keystroke before interrupting the typing loop.
+    const typed = [];
+    const onInput = req => {
+      if (req.url.startsWith("/api/ping?typed=")) typed.push(req.url.split("=")[1]);
+    };
+    site.on("request", onInput);
+    const typing = bctlFail("type", "ab", "--delay", "1500", ...borrowed).catch(e => e);
+    try {
+      const deadline = Date.now() + 8000;
+      while (!typed.length && Date.now() < deadline) await sleep(25);
+      assert.deepEqual(typed, ["a"]);
+      const stopped = await bctl("session", "stop", other.session_id);
+      assert.ok(stopped.returned_tabs.includes(target.tab_id));
+      assert.ok(!stopped.closed_tabs.includes(target.tab_id));
+      const result = await typing;
+      assert.ok(["user_aborted", "not_found", "permission_denied"].includes(result.code), String(result.message));
+      assert.deepEqual(typed, ["a"]);
+    } finally {
+      site.off("request", onInput);
+    }
+    const remaining = await bctl("tab", "list", "--scope", "user", ...S());
+    assert.ok(remaining.tabs.some((t) => t.tab_id === target.tab_id));
+  });
+
+  await step("navigation honors DOMContentLoaded before load and reports timeout exits", async () => {
+    const prev = await bctl("snapshot", ...S());
+    const ref = /textbox "Search" (@e\d+)/.exec(prev.text)[1];
+    try {
+      const early = await bctl("open", `${base}/loading`, "--wait", "domcontentloaded", "--timeout", "4000", ...S());
+      assert.equal(early.status, "complete");
+      assert.equal(early.url, `${base}/loading`);
+      const ready = await bctl("wait", "nav", "--url", "/loading", "--wait", "domcontentloaded", "--timeout", "1000", ...S());
+      assert.equal(ready.reached, "domcontentloaded");
+      assert.equal((await bctlTimeout("wait", "nav", "--timeout", "150", ...S())).reached, "timeout");
+      assert.equal((await bctlTimeout("open", `${base}/loading?again`, "--timeout", "300", ...S())).status, "timeout");
+    } finally {
+      for (const res of pendingImages) res.end();
+    }
+    await bctl("open", `${base}/`, ...S());
+    const fresh = await bctl("snapshot", "--since", prev.observation_id, ...S());
+    assert.equal(fresh.delta, undefined);
+    assert.notEqual(/textbox "Search" (@e\d+)/.exec(fresh.text)[1], ref);
+    assert.equal((await bctlFail("wait", "element", ref, "--state", "detached", ...S())).data.reason, "ref_not_found");
   });
 
 
@@ -518,11 +708,29 @@ try {
     const names = list.result.tools.map((t) => t.name);
     for (const n of ["browser_open", "browser_snapshot", "browser_click", "browser_tables", "browser_upload", "browser_download", "browser_record"]) assert.ok(names.includes(n), n);
     const before = (await bctl("session", "list")).sessions.length;
-    const open = await mcp.request("tools/call", { name: "browser_open", arguments: { url: `${base}/files.html` } });
+    const invalid = await mcp.request("tools/call", { name: "browser_open", arguments: { url: `${base}/files.html`, timeout_ms: -1 } });
+    assert.equal(invalid.result.isError, true);
+    assert.equal((await bctl("session", "list")).sessions.length, before);
+    try {
+      const stalled = await mcp.request("tools/call", { name: "browser_open", arguments: { url: `${base}/loading`, timeout_ms: 300 } });
+      assert.equal(stalled.result.isError, true);
+      assert.match(stalled.result.content[0].text, /timeout/);
+    } finally {
+      for (const res of pendingImages) res.end();
+    }
+    const open = await mcp.request("tools/call", { name: "browser_open", arguments: { url: `${base}/files.html`, wait_until: "domcontentloaded" } });
     assert.ok(!open.result.isError, JSON.stringify(open.result));
     assert.match(open.result.content[0].text, /Files Fixture/);
     const snap = await mcp.request("tools/call", { name: "browser_snapshot", arguments: {} });
     assert.match(snap.result.content[0].text, /button "Choose files" @e\d+/);
+    const since = /observation (\w+)/.exec(snap.result.content[0].text)[1];
+    const update = await mcp.request("tools/call", { name: "browser_snapshot", arguments: { since } });
+    assert.ok(update.result.content[0].text.includes(`outline unchanged since ${since}`));
+    const wait = (args) => mcp.request("tools/call", { name: "browser_wait", arguments: args });
+    assert.match((await wait({ wait_until: "domcontentloaded" })).result.content[0].text, /^domcontentloaded/);
+    assert.equal((await wait({ element: "#missing", timeout_ms: 100 })).result.isError, true);
+    assert.equal((await wait({ element: "#pick", ms: 1 })).result.isError, true);
+    assert.equal((await wait({ element: "#pick", poll_ms: 25 })).result.isError, undefined);
     const tables = await mcp.request("tools/call", { name: "browser_tables", arguments: { index: 0 } });
     assert.match(tables.result.content[0].text, /\| Ann \| 90 \|/);
     const shot = await mcp.request("tools/call", { name: "browser_screenshot", arguments: {} });
